@@ -25,8 +25,17 @@
 local FFIUtil   = require("ffi/util")
 local logger    = require("logger")
 local UIManager = require("ui/uimanager")
+local HookState = require("infra/sui_hook_state")
 
 local Providers = {}
+
+local PROVIDERS_STATE = "_simpleui_metadata_providers"
+local COMICINFO_STATE = "_simpleui_comicinfo"
+-- BookInfoManager functions the install replaces.
+local PROVIDERS_KEYS = {
+    "getBookInfo", "extractBookInfo", "extractInBackground", "terminateBackgroundJobs",
+    "isExtractingInBackground",
+}
 
 -- ---------------------------------------------------------------------------
 -- Paths
@@ -564,10 +573,10 @@ local function getChapterArchiveProvider(path)
     local ok, CbzDocument = pcall(require, "extensions/CbzDocument")
     if not (ok and type(CbzDocument) == "table") then return nil end
 
-    if not CbzDocument._simpleui_comicinfo_patched then
-        CbzDocument._simpleui_comicinfo_patched = true
+    local comic_state = HookState.acquire(CbzDocument, COMICINFO_STATE)
+    if comic_state then
         local orig = CbzDocument.getDocumentProps
-        function CbzDocument:getDocumentProps(...)
+        HookState.add(comic_state, CbzDocument, "getDocumentProps", function(self, ...)
             local props = orig(self, ...)
             if type(props) ~= "table" then props = {} end
 
@@ -587,7 +596,7 @@ local function getChapterArchiveProvider(path)
                 props.description = props.notes
             end
             return props
-        end
+        end)
     end
 
     return CbzDocument
@@ -774,9 +783,12 @@ function Providers.install()
             or type(DocumentRegistry.getProvider) ~= "function" then
         return false
     end
-    if BookInfoManager._simpleui_metadata_providers_patched then
+    if rawget(BookInfoManager, PROVIDERS_STATE) then
         return true
     end
+    local state = HookState.acquire(BookInfoManager, PROVIDERS_STATE)
+    local native = {}
+    for _, key in ipairs(PROVIDERS_KEYS) do native[key] = rawget(BookInfoManager, key) end
 
     local orig_getBookInfo = BookInfoManager.getBookInfo
     local orig_extractBookInfo = BookInfoManager.extractBookInfo
@@ -897,7 +909,9 @@ function Providers.install()
         end
     end
 
-    BookInfoManager._simpleui_metadata_providers_patched = true
+    for _, key in ipairs(PROVIDERS_KEYS) do
+        HookState.track(state, { { BookInfoManager, key, native[key] } })
+    end
     return true
 end
 

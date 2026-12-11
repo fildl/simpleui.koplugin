@@ -14,7 +14,7 @@
 --   Layout.pageSpans(page, pfx)                          -> ids, spans
 --   Layout.pageRows(page, pfx)                           -> bento rows, spans
 
-local Registry    = require("modules/moduleregistry")
+local Registry    = require("modules/sui_moduleregistry")
 local SUISettings = require("infra/sui_store")
 local Bento       = require("infra/sui_bento")
 
@@ -155,20 +155,22 @@ function LayoutService.save(layout, pfx, layout_key, screen_id, opts)
         end
     end
 
+    -- The screen's module snapshot is stale; a parked instance is dropped.
+    require("engines/sui_screen_engine").setCfgCache(screen_id, nil)
+
     if opts and opts.silent then return end
 
     -- Repaint whichever screen this layout belongs to, if it's currently
-    -- open. The built-in Homescreen keeps going through the flat HS.refresh
-    -- (unchanged codepath); any other screen_id uses the generic, id-aware
-    -- refreshScreen — see engines/sui_screen_engine.lua.
-    local HS = package.loaded["screens/sui_homescreen"]
-    if HS then
+    -- open. The built-in Homescreen goes through refresh; any other
+    -- screen_id uses the generic, id-aware refreshScreen.
+    local SE = package.loaded["engines/sui_screen_engine"]
+    if SE then
         if screen_id == "hs" then
-            if HS._instance then
-                pcall(function() HS.refresh(false) end)
+            if SE.visible("hs") then
+                pcall(function() SE.refresh(false) end)
             end
-        elseif HS.refreshScreen then
-            pcall(function() HS.refreshScreen(screen_id, false) end)
+        else
+            pcall(function() SE.refreshScreen(screen_id, false) end)
         end
     end
 end

@@ -78,9 +78,13 @@ local SIZE_KEY    = "simpleui_tb_size_pct"
 local STYLE_KEY   = "simpleui_tb_style"
 local TABS_ORDER_KEY = "simpleui_tb_tabs_order"
 local SEARCH_ID   = "fm_search"
+local COLL_ID     = "collections"
+local PAGE_ID     = "page_count"
 
 M.STYLE_CLASSIC = "classic"
 M.STYLE_TABS    = "tabs"
+M.PAGE_ID       = PAGE_ID
+M.SEARCH_ID     = SEARCH_ID
 
 local _VIS_DEFAULTS = {
     fm_menu       = true,
@@ -96,6 +100,12 @@ local _VIS_DEFAULTS = {
     series        = false,
     tags          = false,
     nationality   = true,
+    [COLL_ID]     = false,
+    -- Shown by default where the pagination bar no longer shows the page.
+    [PAGE_ID]     = function()
+        return SUISettings:isTrue("simpleui_bar_navpager_enabled")
+            or SUISettings:isTrue("simpleui_bar_pagination_show_subtitle")
+    end,
 }
 
 -- Default side/order configs for FM and injected widgets.
@@ -136,7 +146,11 @@ local function _visKey(id) return "simpleui_tb_item_" .. id end
 
 function M.isItemVisible(id)
     local v = SUISettings:readSetting(_visKey(id))
-    if v == nil then return _VIS_DEFAULTS[id] ~= false end
+    if v == nil then
+        local default = _VIS_DEFAULTS[id]
+        if type(default) == "function" then return default() end
+        return default ~= false
+    end
     return v == true
 end
 function M.setItemVisible(id, v) SUISettings:saveSetting(_visKey(id), v) end
@@ -313,7 +327,7 @@ local function _seriesViewOf(fc)
     return it and it._sg_is_series_view and it or nil
 end
 
--- M.isAtRoot: exported so sui_patches can use the same criterion without
+-- M.isAtRoot: exported so infra/patches/sui_menus_patches.lua can use the same criterion without
 -- duplicating the logic or depending on the _simpleui_has_go_up flag.
 local function _isAtRoot(fc)
     if not fc then return true end
@@ -551,11 +565,11 @@ end
 local TABS_ICON_SCALE = 1.37
 
 -- Face of the tab labels, scaled by the title-bar size. `base_size` is a
--- SUIStyle font size (default FS_BODY). Also used by other tab bars so they
+-- SUIStyle font size (default FS_SUBTITLE). Also used by other tab bars so they
 -- scale with the title-bar tabs.
 function M.getTabsFace(base_size)
     local S = SUIStyle()
-    return require("ui/font"):getFace(S.FACE_REGULAR, math.floor((base_size or S.FS_BODY) * M.getSizeScale()))
+    return require("ui/font"):getFace(S.FACE_REGULAR, math.floor((base_size or S.FS_SUBTITLE) * M.getSizeScale()))
 end
 
 -- Metrics of the compact tabs-style bar, scaled by the title-bar size. The
@@ -570,7 +584,7 @@ local function _tabsMetrics()
     return {
         face      = face,
         iw        = text_h,                        -- icon size == text height
-        pad_v     = math.floor(Screen:scaleBySize(7) * scale), -- above and below the text row
+        pad_v     = math.floor(Screen:scaleBySize(8) * scale), -- above and below the text row
         margin    = SideM(),                       -- screen edge to icon
         back_gap  = Screen:scaleBySize(14),        -- back icon to the content beside it
         tap_pad_h = Screen:scaleBySize(8),         -- horizontal tap-area padding
@@ -731,7 +745,8 @@ local function _newBackButton(tb, parent, iw, edge, icon_scale)
     return btn
 end
 
--- Builds the injected search button; it opens the file search of the library.
+-- Builds the injected search button; a tap opens the search chosen in the
+-- Title Bar menu, a long press the sheet to choose it (sui_search_action).
 -- `edge` and `icon_scale` (both optional) set the icon alignment and its
 -- icon / slot ratio, see SUIStyle.applyIconToBtn.
 local function _newSearchButton(tb, fm_self, iw, edge, icon_scale)
@@ -743,8 +758,10 @@ local function _newSearchButton(tb, fm_self, iw, edge, icon_scale)
         padding     = tb.button_padding or Screen:scaleBySize(11),
         show_parent = tb.show_parent or fm_self,
         callback    = function()
-            local fs = fm_self.filesearcher
-            if fs and fs.onShowFileSearch then fs:onShowFileSearch() end
+            require("features/library/sui_search_action").run(fm_self)
+        end,
+        hold_callback = function()
+            require("features/library/sui_search_action").showChooser(fm_self)
         end,
     }
     btn.sui_icon_scale = icon_scale
@@ -952,7 +969,8 @@ local function _installBackController(fm_self, shown_x, on_state)
                     fc_self._sui_leaf_origin = nil
                     if fc_self.path == origin.leaf then
                         BM.returnFromLeaf(fc_self, fm_self, origin)
-                        refreshState(fc_self, 1)
+                        -- The list may open on the page of the book it came from.
+                        refreshState(fc_self, fc_self.page or 1)
                         return true
                     end
                 end
@@ -1231,6 +1249,83 @@ local function _padTapArea(btn, m)
     btn:update()
 end
 
+-- Page count ("3/12") of a tabs-style bar `tb`, added to it as a child at the
+-- right end of the strip; hidden on a single page. `dirty_widget` is the
+-- window repainted when only its text changes.
+--   pc:sync(page, page_num)  -- from Menu.updatePageInfo (see sui_menus_patches);
+--                            -- calls pc.relayout() when its width changed
+--   pc:place(right_x)        -- from the owner's layout: its right edge
+--   pc.w                     -- width it takes; 0 while hidden
+local function _newPageCount(tb, m, dirty_widget)
+    local UI             = require("infra/sui_core")
+    local Geom           = require("ui/geometry")
+    local LeftContainer  = require("ui/widget/container/leftcontainer")
+    local TextWidget     = require("ui/widget/textwidget")
+    local UIManager      = require("ui/uimanager")
+
+    local function ink() return (_barInk()) or SUIStyle().COLOR.text_primary end
+
+    local label = UI.makeColoredText{ text = "", face = m.face, padding = 0, fgcolor = ink() }
+    local box   = LeftContainer:new{ dimen = Geom:new{ w = 0, h = tb:getHeight() }, label }
+    box.overlap_offset = { _hideOffset(m.sw), 0 }
+    local painted_x, painted_y
+    function box:paintTo(bb, x, y)
+        if self.dimen.w == 0 then return end
+        painted_x, painted_y = x, y
+        label._fg = ink()
+        LeftContainer.paintTo(self, bb, x, y)
+    end
+    table.insert(tb, box)
+
+    local pc = { w = 0, box = box }
+    local text, page_num_w, measured_num
+
+    function pc:sync(page, page_num)
+        local w = 0
+        if page_num > 1 then
+            local new_text = page .. "/" .. page_num
+            if new_text ~= text then
+                text = new_text
+                UI.updateColoredText(label, text)
+            end
+            -- Room for the widest count of this page_num.
+            if page_num ~= measured_num then
+                measured_num = page_num
+                local probe = TextWidget:new{ text = page_num .. "/" .. page_num, face = m.face, padding = 0 }
+                page_num_w = probe:getSize().w
+                probe:free()
+            end
+            w = page_num_w
+        end
+        if w ~= self.w then
+            self.w      = w
+            box.dimen.w = w
+            if self.relayout then self.relayout() end
+        elseif w > 0 and painted_x then
+            UIManager:setDirty(dirty_widget, "ui",
+                Geom:new{ x = painted_x, y = painted_y, w = w, h = box.dimen.h })
+        end
+    end
+
+    function pc:place(right_x)
+        box.overlap_offset = { self.w > 0 and right_x - self.w or _hideOffset(m.sw), 0 }
+    end
+
+    tb._sui_page_count = pc
+    return pc
+end
+
+-- Removes the page count of `tb`, if any, from it.
+local function _removePageCount(tb)
+    local pc = tb._sui_page_count
+    if not pc then return end
+    for i = #tb, 1, -1 do
+        if tb[i] == pc.box then table.remove(tb, i); break end
+    end
+    pc.box:free()
+    tb._sui_page_count = nil
+end
+
 -- Browse modes the strip offers: the filesystem view plus every browse
 -- dimension; only the filesystem view when browsing by metadata is disabled.
 local function _availableModes()
@@ -1238,11 +1333,12 @@ local function _availableModes()
     return (BM and BM.isEnabled()) and BM.MODES or { "normal" }
 end
 
--- Strip items in saved order: the browse tabs followed by the search button
--- by default.
+-- Strip items in saved order: the browse tabs, the collections tab and the
+-- search button by default.
 function M.getTabsOrder()
     local BM       = _BrowseMeta()
     local defaults = { _unpack(BM and BM.MODES or { "normal" }) }
+    defaults[#defaults + 1] = COLL_ID
     defaults[#defaults + 1] = SEARCH_ID
     return Config.mergeOrder(SUISettings:readSetting(TABS_ORDER_KEY), defaults)
 end
@@ -1253,7 +1349,7 @@ function M.setTabsOrder(order) SUISettings:saveSetting(TABS_ORDER_KEY, order) en
 -- are available in the current configuration.
 function M.getTabsEntries()
     local BM     = _BrowseMeta()
-    local labels = { [SEARCH_ID] = _("Search") }
+    local labels = { [SEARCH_ID] = _("Search"), [COLL_ID] = _("Collections") }
     for _i, mode in ipairs(_availableModes()) do
         labels[mode] = BM and BM.getModeLabel(mode) or _("Library")
     end
@@ -1283,6 +1379,30 @@ local function _stripItems(search_w)
     return items, has_search
 end
 
+-- Set while the collections list opens from the library tabs, so that its
+-- title bar shows the tabs too (see M.applyToSub).
+local _coll_tabs_pending = false
+
+-- Runs `fn(...)`, which opens the collections list, with the library tabs
+-- requested for its title bar.
+local function _withCollTabs(fn, ...)
+    _coll_tabs_pending = true
+    local ok, err = pcall(fn, ...)
+    _coll_tabs_pending = false
+    if not ok then error(err, 0) end
+end
+
+local function _liveFM()
+    local FileManager = package.loaded["apps/filemanager/filemanager"]
+    return FileManager and FileManager.instance
+end
+
+-- Opens the collections list of `fm` with the library tabs in its title bar.
+local function _openCollections(fm)
+    local coll = fm and fm.collections
+    if coll and coll.onShowCollList then _withCollTabs(coll.onShowCollList, coll) end
+end
+
 -- True when `view` (see _installBackController) is a top-level view of the
 -- library, where the tabs apply: the home folder, or the Authors/Series/Tags
 -- lists. Folders below it, the books of one author/series/tag and a series
@@ -1308,6 +1428,13 @@ local function _isFilesystemView(view)
     return not BM or not BM.getPathLevel(view.path)
 end
 
+-- True when `view` is the flat view, whose menu acts on the folder it lists.
+local function _isFlatView(view)
+    if view.series then return false end
+    local BM = _BrowseMeta()
+    return BM ~= nil and BM.getPathLevel(view.path) == "flat"
+end
+
 -- Name shown in place of the tabs on an inner view.
 local function _innerViewLabel(view)
     if view.series then return view.series._sg_series_name or "" end
@@ -1329,8 +1456,8 @@ local function _applyTabs(fm_self, tb)
         _padTapArea(rb, m)
     end)
 
-    -- The menu actions only apply to the filesystem views: the button is moved
-    -- off-screen with its callbacks disabled elsewhere.
+    -- The menu actions only apply to the filesystem views and the flat view:
+    -- the button is moved off-screen with its callbacks disabled elsewhere.
     local function setMenuVisible(visible)
         local rb, snap = tb.right_button, fm_self._titlebar_rb
         if not (rb and snap) then return end
@@ -1377,11 +1504,16 @@ local function _applyTabs(fm_self, tb)
         tabs      = items,
         ink_fn    = _barInk,
         on_select = function(mode)
+            if mode == COLL_ID then return _openCollections(fm_self) end
             local BM = _BrowseMeta()
             if BM then BM.activateMode(fm_self, mode) end
         end,
         -- Long press: switch to the tab, then show its view and sort options.
         on_hold = function(mode)
+            if mode == COLL_ID then
+                _openCollections(fm_self)
+                return require("features/library/sui_sort_sheet").show(fm_self, COLL_ID)
+            end
             local BM = _BrowseMeta()
             if not BM then return end
             if BM.getCurrentMode(fm_self.file_chooser) ~= mode then
@@ -1395,12 +1527,24 @@ local function _applyTabs(fm_self, tb)
     table.insert(tb, strip)
     fm_self._titlebar_tab_strip = strip
 
-    -- Library root: tabs with the current mode highlighted. Inner view: its name.
-    _installBackController(fm_self, up_x, function(_, view, back_visible)
+    local page_count = M.isItemVisible(PAGE_ID) and _newPageCount(tb, m, fm_self) or nil
+
+    -- Library root: tabs with the current mode highlighted. Inner view: its
+    -- name. The page count ends the strip, in place of the menu button where
+    -- that is hidden.
+    local last_view, last_back_visible
+    local function layout(view, back_visible)
         local x = back_visible and strip_x_back or strip_x_flush
-        strip:setSpan(x, menu_x - x)
-        setMenuVisible(_isFilesystemView(view))
-        if _isLibraryRoot(view) then
+        local menu_visible = _isFilesystemView(view) or _isFlatView(view)
+        local root = _isLibraryRoot(view)
+        local count_right = menu_visible and menu_x or (sw - m.margin)
+        local strip_end = menu_x
+        if page_count and page_count.w > 0 then
+            strip_end = math.min(menu_x, count_right - page_count.w - m.back_gap)
+        end
+        strip:setSpan(x, strip_end - x)
+        setMenuVisible(menu_visible)
+        if root then
             local BM = _BrowseMeta()
             strip:setActive(BM and BM.getPathMode(view.path) or "normal")
         else
@@ -1412,9 +1556,25 @@ local function _applyTabs(fm_self, tb)
             search_btn.overlap_offset = {
                 cell_x and (x + cell_x - m.tap_pad_h) or _hideOffset(sw), 0 }
         end
+        if page_count then page_count:place(count_right) end
+    end
+
+    if page_count then
+        page_count.relayout = function()
+            if not last_view then return end
+            layout(last_view, last_back_visible)
+            require("ui/uimanager"):setDirty(fm_self, "ui", tb.dimen)
+        end
+    end
+
+    _installBackController(fm_self, up_x, function(_, view, back_visible)
+        last_view, last_back_visible = view, back_visible
+        layout(view, back_visible)
     end)
 
     _refreshBackState(fm_self)
+    local fc = fm_self.file_chooser
+    if page_count and fc then page_count:sync(fc.page or 0, fc.page_num or 0) end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1515,6 +1675,7 @@ function M.restore(fm_self)
             fm_self[key] = nil
         end
     end
+    _removePageCount(tb)
     fm_self._simpleui_browse_x_compact  = nil
     fm_self._titlebar_browse_gen_hooked = nil
 
@@ -1732,17 +1893,80 @@ function M.applyToSub(widget)
         end
     end
 
+    -- Collections list opened from the library tabs: its strip shows those
+    -- tabs, with the collections tab active, in place of the page title.
+    local lib_tabs = tabs_m ~= nil and widget.name == "coll_list"
+        and (widget._sui_lib_tabs or _coll_tabs_pending)
+    if lib_tabs and not widget._sui_lib_tabs then
+        widget._sui_lib_tabs = true
+        -- A rotation closes the list and opens a new one, which keeps the tabs.
+        local recreate = widget._recreate_func
+        if recreate then
+            widget._recreate_func = function(...) _withCollTabs(recreate, ...) end
+        end
+    end
+
+    -- A collection opened from that list goes back to a new list, which keeps
+    -- the tabs.
+    if widget.name == "collections" and widget.onReturn and not widget._sui_lib_tabs_return then
+        local fm   = _liveFM()
+        local list = fm and fm.collections and fm.collections.coll_list
+        if list and list._sui_lib_tabs then
+            widget._sui_lib_tabs_return = true
+            local on_return = widget.onReturn
+            widget.onReturn = function(...) _withCollTabs(on_return, ...) end
+        end
+    end
+
     -- Title strip (tabs style): the page title as a bold left-aligned label,
     -- flush left while the back button is hidden and right of it while shown.
-    local strip, strip_x_flush, strip_x_back
+    local strip, strip_x_flush, strip_x_back, search_btn, page_count
     if tabs_m then
         strip_x_flush = tabs_m.margin
         strip_x_back  = tabs_m.margin + iw + tabs_m.back_gap
+        local items, on_select, on_hold
+        if lib_tabs then
+            local has_search
+            items, has_search = _stripItems(iw)
+            local fm = _liveFM()
+            -- The collections tab goes back to the first page, or shows its
+            -- options on a long press; any other tab closes the list and acts
+            -- as on the library bar.
+            local function toLibrary(handler)
+                return function(id)
+                    if id == COLL_ID then
+                        if handler == "on_hold" then
+                            return require("features/library/sui_sort_sheet").show(_liveFM(), COLL_ID)
+                        end
+                        return widget:onGotoPage(1)
+                    end
+                    if widget.close_callback then
+                        widget.close_callback(true)
+                    else
+                        require("ui/uimanager"):close(widget)
+                    end
+                    local live = _liveFM()
+                    local fm_strip = live and live._titlebar_tab_strip
+                    if fm_strip and fm_strip[handler] then fm_strip[handler](id) end
+                end
+            end
+            on_select, on_hold = toLibrary("on_select"), toLibrary("on_hold")
+            if has_search and fm then
+                search_btn = _newSearchButton(tb, fm, iw, nil, TABS_ICON_SCALE)
+                _padTapArea(search_btn, tabs_m)
+                search_btn.overlap_offset = { _hideOffset(sw), 0 }
+                table.insert(tb, search_btn)
+                widget._titlebar_sub_search_btn = search_btn
+            end
+        end
         strip = require("engines/sui_tab_strip").new{
-            width  = menu_x - strip_x_flush,
-            height = tb:getHeight(),
-            face   = tabs_m.face,
-            ink_fn = _barInk,
+            width     = menu_x - strip_x_flush,
+            height    = tb:getHeight(),
+            face      = tabs_m.face,
+            tabs      = items,
+            on_select = on_select,
+            on_hold   = on_hold,
+            ink_fn    = _barInk,
         }
         strip.overlap_align = nil
         strip:setSpan(strip_x_flush, menu_x - strip_x_flush)
@@ -1750,15 +1974,18 @@ function M.applyToSub(widget)
         -- after the bar was built; take it from there and blank the native one.
         local native = tb.title_widget and tb.title_widget.text
         widget._titlebar_sub_title = (native and native ~= "") and native or widget.title or ""
-        strip:setLabel(widget._titlebar_sub_title)
+        if lib_tabs then strip:setActive(COLL_ID) else strip:setLabel(widget._titlebar_sub_title) end
         table.insert(tb, strip)
         widget._titlebar_sub_strip = strip
+        if M.isItemVisible(PAGE_ID) then page_count = _newPageCount(tb, tabs_m, widget) end
         if tb.setTitle then pcall(tb.setTitle, tb, "", true) end
 
-        -- The host updates the title through the title bar; route it to the strip.
+        -- The host updates the title through the title bar; route it to the
+        -- strip, which shows it unless it shows the library tabs.
         widget._titlebar_sub_orig_setTitle = rawget(tb, "setTitle") or false
         tb.setTitle = function(tb_self, text)
             widget._titlebar_sub_title = text or ""
+            if lib_tabs then return end
             strip:setLabel(widget._titlebar_sub_title)
             require("ui/uimanager"):setDirty(tb_self.show_parent or widget, "ui", tb_self.dimen)
         end
@@ -1780,12 +2007,13 @@ function M.applyToSub(widget)
                 -- all sub-widgets (collections, history, coll_list, …). The tabs
                 -- style only leaves the view; the classic style also pages back:
                 --
-                --   onReturn              → show; tap = onReturn (or onClose fallback)
+                --   onReturn, paths left  → show; tap = onReturn
+                --   onReturn, no paths    → show; tap = onClose (leaves the widget)
                 --   no onReturn           → hide (nothing to go back to)
                 --   classic, page > 1     → show; tap = previous page, hold = page 1
                 --
-                -- This mirrors the native bar: page_return_arrow is enabled when
-                -- #self.paths > 0 (there is somewhere to go back to).
+                -- Like the native page_return_arrow, onReturn only has somewhere
+                -- to go back to while #self.paths > 0.
                 local paginates = tabs_m == nil
                 local function _applySubBackButtonState(w_self, page)
                     local btn = w_self._titlebar_sub_back_btn
@@ -1812,9 +2040,11 @@ function M.applyToSub(widget)
                             btn.hold_callback = function() w_self:onGotoPage(1) end
                         else
                             -- A return destination (e.g. inside a collection, going
-                            -- back to the collection list via onReturn).
+                            -- back to the collection list via onReturn), or the
+                            -- widget itself when its navigation is at the root.
                             btn.callback = function()
-                                if w_self.onReturn then
+                                local paths = w_self.paths
+                                if w_self.onReturn and (type(paths) ~= "table" or #paths > 0) then
                                     w_self:onReturn()
                                 elseif w_self.onClose then
                                     w_self:onClose()
@@ -1827,8 +2057,24 @@ function M.applyToSub(widget)
                     end
                     if strip then
                         local x = visible and strip_x_back or strip_x_flush
-                        strip:setSpan(x, menu_x - x)
-                        strip:setLabel(w_self._titlebar_sub_title)
+                        -- The page count ends the strip.
+                        local strip_end = menu_x
+                        if page_count and page_count.w > 0 then
+                            strip_end = menu_x - page_count.w - tabs_m.back_gap
+                        end
+                        strip:setSpan(x, strip_end - x)
+                        if lib_tabs then
+                            strip:setActive(COLL_ID)
+                        else
+                            strip:setLabel(w_self._titlebar_sub_title)
+                        end
+                        -- The search button sits in its cell of the tabs.
+                        if search_btn then
+                            local cell_x = strip:getCellX(SEARCH_ID)
+                            search_btn.overlap_offset = {
+                                cell_x and (x + cell_x - tabs_m.tap_pad_h) or _hideOffset(sw), 0 }
+                        end
+                        if page_count then page_count:place(menu_x) end
                     end
                     if w_self.title_bar then
                         require("ui/uimanager"):setDirty(w_self.title_bar.show_parent or w_self, "ui", w_self.title_bar.dimen)
@@ -1836,6 +2082,12 @@ function M.applyToSub(widget)
                 end
 
                 _applySubBackButtonState(widget, widget.page or 1)
+                if page_count then
+                    page_count.relayout = function()
+                        _applySubBackButtonState(widget, widget.page or 1)
+                    end
+                    page_count:sync(widget.page or 0, widget.page_num or 0)
+                end
                 
                 local orig_updatePageInfo = rawget(widget, "updatePageInfo")
                 widget._titlebar_sub_orig_updatePageInfo = orig_updatePageInfo or false
@@ -1882,7 +2134,16 @@ function M.restoreSub(widget)
         end
         pcall(strip.free, strip)
         widget._titlebar_sub_strip = nil
+        _removePageCount(tb)
         widget._titlebar_sub_title = nil
+    end
+    if widget._titlebar_sub_search_btn then
+        local btn = widget._titlebar_sub_search_btn
+        if btn.image then pcall(btn.image.free, btn.image) end
+        for i = #tb, 1, -1 do
+            if tb[i] == btn then table.remove(tb, i); break end
+        end
+        widget._titlebar_sub_search_btn = nil
     end
 
     widget._titlebar_sub_lb      = nil

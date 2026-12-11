@@ -47,13 +47,14 @@
 --   M.setFlat(fm, on)                        — save the setting and show the matching Library view
 --   M.flatHomePath()                         — flat view of the library home folder
 --   M.isFlatRoot(fc)                         — whether the flat view is the top level of `fc`
+--   M.warmTabData(fc, dimension, part)       — fill the data caches of a tab's top-level list
 --   M.navigateToFlat(fm, folder, opts)       — navigate FM to the flat view of `folder`;
 --                                              opts.entry makes it the root (no up item)
 
 local lfs     = require("libs/libkoreader-lfs")
 local ffiUtil = require("ffi/util")
 local logger  = require("logger")
-local Memory  = require("infra/sui_memory")
+local HookState = require("infra/sui_hook_state")
 local Text    = require("infra/sui_text")
 local _ = require("infra/sui_i18n").translate
 local SUISettings = require("infra/sui_store")
@@ -121,8 +122,8 @@ local _last_base_dir = nil -- bounds cache memory: see _ensureCacheBaseDir()
 
 -- Lazy module references — cached on first use, cleared on uninstall.
 local _FM_cache  = nil
-local _SP_cache  = nil
-local _SP_tried  = false
+local _Menus_cache = nil
+local _Menus_tried = false
 local _is_windows = nil
 
 -- ---------------------------------------------------------------------------
@@ -154,12 +155,12 @@ local function _getFileManager()
     return _FM_cache
 end
 
-local function _getSuiPatches()
-    if _SP_tried then return _SP_cache end
-    _SP_tried = true
-    local ok, SP = pcall(require, "infra/sui_patches")
-    if ok and SP then _SP_cache = SP end
-    return _SP_cache
+local function _getMenus()
+    if _Menus_tried then return _Menus_cache end
+    _Menus_tried = true
+    local ok, Menus = pcall(require, "infra/patches/sui_menus_patches")
+    if ok and Menus then _Menus_cache = Menus end
+    return _Menus_cache
 end
 
 -- ---------------------------------------------------------------------------
@@ -304,37 +305,34 @@ function M.navigateTo(fm, mode)
     -- Always mark the dim_list root as the entry point so the up button is
     -- never shown when the user is at the top-level Authors/Series list.
     fc._browse_by_meta_entry_path = target
+    -- No remembered position: the list opens on page 1.
+    fc.path_items[target] = nil
     fm._navbar_suppress_path_change = true
     fc:changeToPath(target)
     fm._navbar_suppress_path_change = nil
     if fm.updateTitleBarPath then
         pcall(function() fm:updateTitleBarPath(target) end)
     end
-    -- Re-evaluates the title-bar state for page 1: onGotoPage re-checks the
-    -- path-based back-button state, which depends on lock_home_folder.
-    if fc.onGotoPage then
-        pcall(function() fc:onGotoPage(1) end)
-    end
     M.setSavedMode(mode)
 end
 
 -- Navigates the FM to the flat view of `folder`. With opts.entry the flat view
 -- is the top level (no up item); otherwise the up item returns to `folder`.
--- opts.focus is a book of the list to focus.
+-- opts.focus is a book of the list to focus: the list opens on its page, else
+-- on page 1.
 function M.navigateToFlat(fm, folder, opts)
     local fc = fm and fm.file_chooser
     if not fc then return end
 
     local target = VirtualPath.buildFlat(folder)
     fc._browse_by_meta_entry_path = (opts and opts.entry) and target or nil
+    -- No remembered position: the list opens on page 1 or on the focused book.
+    fc.path_items[target] = nil
     fm._navbar_suppress_path_change = true
     fc:changeToPath(target, opts and opts.focus)
     fm._navbar_suppress_path_change = nil
     if fm.updateTitleBarPath then
         pcall(function() fm:updateTitleBarPath(target) end)
-    end
-    if fc.onGotoPage then
-        pcall(function() fc:onGotoPage(1) end)
     end
 end
 
@@ -363,9 +361,10 @@ function M.navigateToRoot(fc, fm, mode)
     local target = VirtualPath.buildDimList(base, nil, mode)
     -- Re-set the entry path so the up button stays hidden at this level.
     fc._browse_by_meta_entry_path = target
+    -- No remembered position: the list opens on page 1.
+    fc.path_items[target] = nil
     if fc.path == target then
         if fm then fm._navbar_suppress_path_change = true end
-        pcall(function() fc:onGotoPage(1) end)
         pcall(function() fc:refreshPath() end)
         if fm then fm._navbar_suppress_path_change = nil end
     else
@@ -374,9 +373,6 @@ function M.navigateToRoot(fc, fm, mode)
         if fm then fm._navbar_suppress_path_change = nil end
         if fm and fm.updateTitleBarPath then
             pcall(function() fm:updateTitleBarPath(target) end)
-        end
-        if fc.onGotoPage then
-            pcall(function() fc:onGotoPage(1) end)
         end
     end
 end
@@ -441,6 +437,24 @@ local function _listingFilter(fc)
     return variant, accept
 end
 
+-- Fills the metadata caches of the top-level list of the `dimension` tab, as
+-- the tab would list it from where `fc` is, so switching to it reads no data.
+-- `part` is "values" (the library metadata and the tab's values) or "counts"
+-- (the files behind each value), so the work can be split in two steps.
+function M.warmTabData(fc, dimension, part)
+    if not (fc and fc.path and M.isEnabled() and FilterState.isDimension(dimension)) then return end
+    local ok_bim, bim = pcall(require, "bookinfomanager")
+    if not ok_bim or not bim then return end
+    local base = VirtualPath.getBaseDir(fc.path)
+    _ensureCacheBaseDir(base)
+    if part == "values" then
+        MetadataSource.getFacetValues(bim, base, dimension, nil, M.getShowEmpty())
+    else
+        local variant, accept = _listingFilter(fc)
+        MetadataSource.getValidFacetCounts(bim, base, dimension, nil, variant, accept)
+    end
+end
+
 -- Returns the number of books by *author_name* under the current FM base_dir.
 function M.getAuthorBookCount(fc, author_name)
     if not fc or not author_name or author_name == "" then return 0 end
@@ -499,14 +513,13 @@ function M.navigateToLeaf(fm, dimension, value, opts)
     end
 
     fc._browse_by_meta_entry_path = VirtualPath.buildDimList(base, nil, mode)
+    -- No remembered position: the leaf opens on page 1.
+    fc.path_items[target] = nil
     fm._navbar_suppress_path_change = true
     fc:changeToPath(target)
     fm._navbar_suppress_path_change = nil
     if fm.updateTitleBarPath then
         pcall(function() fm:updateTitleBarPath(target) end)
-    end
-    if fc.onGotoPage then
-        pcall(function() fc:onGotoPage(1) end)
     end
     -- Persist the mode so the next session restores the virtual tree.
     M.setSavedMode(mode)
@@ -598,8 +611,9 @@ end
 -- so the folder decoration (stacked-cover lines + badge) is rendered even
 -- when no cover is available (e.g. the "no author"/"no series" bucket whose
 -- books have no cached covers yet). `first_paths` are the books its cover is
--- taken from, in order; the list is shared, read-only.
-local function _facetFolder(fc, base_dir, filter_state, dimension, entry, index, count, first_paths, collate, first_year)
+-- taken from, in order; the list is shared, read-only. `recent` (optional)
+-- maps facet keys to when their most recently opened book was opened.
+local function _facetFolder(fc, base_dir, filter_state, dimension, entry, index, count, first_paths, collate, recent, first_year)
     local value = entry[1]
     local item  = fc:getListItem(nil, VirtualPath.displayValue(value),
         VirtualPath.buildLeaf(base_dir, filter_state, dimension, value),
@@ -613,14 +627,35 @@ local function _facetFolder(fc, base_dir, filter_state, dimension, entry, index,
     item.virtual_base_dir     = base_dir
     item.virtual_dimension    = dimension
     item.virtual_value        = value
+    item.recent_time          = recent and recent[entry.key]
     return item
+end
+
+-- Per facet key of `dimension`, when its most recently opened book was
+-- opened, if the list at `path` is sorted by recently opened; nil otherwise.
+local function _recentByFacet(fc, bim, base_dir, filter_state, dimension, path)
+    local tab_mode = TabViews.rootMode(path)
+    local sort_id  = tab_mode and TabViews.getSort(tab_mode) or (select(2, fc:getCollate()))
+    if sort_id ~= SortSheet.RECENT_ID then return nil end
+
+    local times, latest, time = SortSheet.recentTimes(), {}, nil
+    local function update(key)
+        if not latest[key] or time > latest[key] then latest[key] = time end
+    end
+    local variant, accept = _listingFilter(fc)
+    local definition = FilterState.DIMENSIONS[dimension]
+    for _i, row in ipairs(MetadataSource.getValidRows(bim, base_dir, filter_state, variant, accept)) do
+        time = times[row[1]]
+        if time then FilterState.eachFacetValue(row, definition, update) end
+    end
+    return latest
 end
 
 -- Appends to `dirs` one folder per sub-group of the leaf `filter_state`
 -- reaches, when sub-grouping applies. Returns the set of group keys listed as
 -- folders (their books are not listed again), or nil when the leaf is not
 -- split.
-local function _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, dirs)
+local function _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, dirs, path)
     local dimension = FilterState.subgroupDimension(filter_state)
     local entry_dim = FilterState.entryDimension(filter_state)
     local grouping_enabled = (dimension == "author") or FolderCovers.getSeriesGrouping(entry_dim)
@@ -640,12 +675,13 @@ local function _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, 
     local groups = FilterState.selectGroups(sizes, total, min_size)
 
     local values = MetadataSource.getFacetValues(bim, base_dir, dimension, filter_state, false)
+    local recent = collate and _recentByFacet(fc, bim, base_dir, filter_state, dimension, path)
     for i, entry in ipairs(values) do
         if groups[entry.key] then
             dirs[#dirs + 1] = collate
                 and _facetFolder(fc, base_dir, filter_state, dimension, entry, i,
                                  counts[entry.key], firsts[entry.key], collate,
-                                 first_years and first_years[entry.key])
+                                 recent, first_years and first_years[entry.key])
                 or true
         end
     end
@@ -749,11 +785,12 @@ local function _getVirtualList(fc, path, collate)
         -- Only built when collate is truthy: a falsy collate means the caller
         -- only wants a cheap item COUNT (mirrors FileChooser:getList's own
         -- "collate == nil count only" path in KOReader core).
-        local real_counts, real_firsts = {}, {}
+        local real_counts, real_firsts, recent = {}, {}, nil
         if collate then
             local variant, accept = _listingFilter(fc)
             real_counts, real_firsts = MetadataSource.getValidFacetCounts(
                 bim, base_dir, active_dimension, filter_state, variant, accept)
+            recent = _recentByFacet(fc, bim, base_dir, filter_state, active_dimension, path)
         end
 
         for i, entry in ipairs(values) do
@@ -766,7 +803,7 @@ local function _getVirtualList(fc, path, collate)
                 local real_count = real_counts[entry.key] or 0
                 if real_count > 0 then
                     dirs[#dirs + 1] = _facetFolder(fc, base_dir, filter_state, active_dimension,
-                        entry, i, real_count, real_firsts[entry.key], collate)
+                        entry, i, real_count, real_firsts[entry.key], collate, recent)
                 end
             end
         end
@@ -782,7 +819,7 @@ local function _getVirtualList(fc, path, collate)
         local leaf_dimension = trail[#trail] and trail[#trail].dimension
         MetadataSource.sortFiles(rows, leaf_dimension)
 
-        local subgroups, subgroup_dim = _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, dirs)
+        local subgroups, subgroup_dim = _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, dirs, path)
 
         for _, row in ipairs(rows) do
             -- Books of a sub-group are listed inside its folder.
@@ -839,23 +876,9 @@ end
 -- FileChooser patches
 -- ---------------------------------------------------------------------------
 
-local _patched_genitp     = false
-local _patched_genit      = false
-local _patched_refresh    = false
-local _patched_menusel    = false
-local _patched_menuhold   = false
-local _patched_mandatory  = false
-local _patched_realpath   = false
-local _patched_showdialog = false
-
-local _orig_genItemTableFromPath = nil
-local _orig_genItemTable         = nil
-local _orig_refreshPath          = nil
-local _orig_onMenuSelect         = nil
-local _orig_onMenuHold           = nil
-local _orig_getMenuItemMandatory = nil
-local _orig_realpath             = nil
-local _orig_showFileDialog       = nil
+local PATCHES_STATE   = "_simpleui_browse"
+local FM_SAFETY_STATE = "_simpleui_browse_fm_safety"
+local TITLEBAR_STATE  = "_simpleui_browse_titlebar"
 
 local function _installPatches()
     local FileChooser = require("ui/widget/filechooser")
@@ -864,11 +887,12 @@ local function _installPatches()
     -- Resolve once; avoids require("ffi") on every folder navigation.
     _is_windows = (require("ffi").os == "Windows")
 
-    if not _patched_genitp then
-        _patched_genitp = true
-        _orig_genItemTableFromPath = FileChooser.genItemTableFromPath
-        local orig = _orig_genItemTableFromPath
-        FileChooser.genItemTableFromPath = function(fc, path)
+    local state = HookState.acquire(FileChooser, PATCHES_STATE)
+    if not state then return end
+
+    do
+        local orig = FileChooser.genItemTableFromPath
+        HookState.add(state, FileChooser, "genItemTableFromPath", function(fc, path)
             if VirtualPath.isVirtual(path) then
                 local collate = fc:getCollate()
                 local dirs, fls = _getVirtualList(fc, path, collate)
@@ -876,14 +900,12 @@ local function _installPatches()
                 return fc:genItemTable(dirs, fls, path), true
             end
             return orig(fc, path)
-        end
+        end)
     end
 
-    if not _patched_genit then
-        _patched_genit = true
-        _orig_genItemTable = FileChooser.genItemTable
-        local orig = _orig_genItemTable
-        FileChooser.genItemTable = function(fc, dirs, fls, path)
+    do
+        local orig = FileChooser.genItemTable
+        HookState.add(state, FileChooser, "genItemTable", function(fc, dirs, fls, path)
             if path == nil then
                 return orig(fc, dirs, fls, path)
             end
@@ -971,68 +993,57 @@ local function _installPatches()
             end
 
             return item_table
-        end
+        end)
     end
 
-    if not _patched_refresh then
-        _patched_refresh = true
-        _orig_refreshPath = FileChooser.refreshPath
-        local orig = _orig_refreshPath
-        FileChooser.refreshPath = function(fc)
-            -- Listing the path already shown picks up library changes, so the
-            -- cached metadata is dropped; moving to another path keeps it.
+    do
+        local orig = FileChooser.refreshPath
+        HookState.add(state, FileChooser, "refreshPath", function(fc)
+            -- Listing the path already shown picks up files changed on disk,
+            -- so what depends on them is checked again; moving to another
+            -- path keeps it. Metadata changes are caught by MetadataSource.
             if fc._sui_listed_path == fc.path then
-                MetadataSource.clearCache()
+                MetadataSource.clearListings()
                 local ok_cf, CoverFinder = pcall(require, "features/library/sui_cover_finder")
                 if ok_cf and CoverFinder then CoverFinder.clearCache() end
             end
             fc._sui_listed_path = fc.path
             return orig(fc)
-        end
+        end)
     end
 
-    if not _patched_menusel then
-        _patched_menusel = true
-        _orig_onMenuSelect = FileChooser.onMenuSelect
-        local orig = _orig_onMenuSelect
-        FileChooser.onMenuSelect = function(fc, item)
+    do
+        local orig = FileChooser.onMenuSelect
+        HookState.add(state, FileChooser, "onMenuSelect", function(fc, item)
             if item and item.path and VirtualPath.isVirtual(item.path) then
                 if item.is_go_up and M.getPathLevel(fc.path) == "dim_list" then
                     local FM = _getFileManager()
                     M.exitToNormal(fc, FM and FM.instance)
                     return true
                 end
-                fc:changeToPath(item.path, item.is_go_up and fc.path)
-                -- Re-evaluate the back-button after entering a virtual
-                -- sub-folder, so lock_home_folder does not suppress it
-                -- incorrectly.
-                if fc.onGotoPage then
-                    pcall(function() fc:onGotoPage(1) end)
-                end
+                -- No remembered position: the folder opens on page 1.
+                fc.path_items[item.path] = nil
+                fc:changeToPath(item.path)
                 return true
             end
             return orig(fc, item)
-        end
+        end)
     end
 
-    if not _patched_mandatory then
-        _patched_mandatory = true
-        _orig_getMenuItemMandatory = FileChooser.getMenuItemMandatory
-        local orig = _orig_getMenuItemMandatory
+    do
+        local orig = FileChooser.getMenuItemMandatory
         local T    = ffiUtil.template
-        FileChooser.getMenuItemMandatory = function(fc, item, collate)
+        HookState.add(state, FileChooser, "getMenuItemMandatory", function(fc, item, collate)
             if item.nb_sub_files then
                 return T("%1 \u{F016}", item.nb_sub_files)
             end
             return orig(fc, item, collate)
-        end
+        end)
     end
 
-    if not _patched_realpath then
-        _patched_realpath = true
-        _orig_realpath = ffiUtil.realpath
-        local orig = _orig_realpath
-        ffiUtil.realpath = function(path)
+    do
+        local orig = ffiUtil.realpath
+        HookState.add(state, ffiUtil, "realpath", function(path)
             if path and path ~= "/" and path:sub(-1) == "/" then
                 path = path:sub(1, -2)
             end
@@ -1043,14 +1054,12 @@ local function _installPatches()
                 return path
             end
             return orig(path)
-        end
+        end)
     end
 
-    if not _patched_showdialog then
-        _patched_showdialog = true
-        _orig_showFileDialog = FileChooser.showFileDialog
-        local orig = _orig_showFileDialog
-        FileChooser.showFileDialog = function(fc, item)
+    do
+        local orig = FileChooser.showFileDialog
+        HookState.add(state, FileChooser, "showFileDialog", function(fc, item)
             if item and item.path and VirtualPath.isVirtual(item.path) then
                 fc.book_props = nil
                 -- In mosaic/grid mode (display_mode_type == "mosaic") the
@@ -1071,14 +1080,12 @@ local function _installPatches()
                 return true
             end
             return orig(fc, item)
-        end
+        end)
     end
 
-    if not _patched_menuhold then
-        _patched_menuhold = true
-        _orig_onMenuHold = FileChooser.onMenuHold
-        local orig = _orig_onMenuHold
-        FileChooser.onMenuHold = function(fc, item)
+    do
+        local orig = FileChooser.onMenuHold
+        HookState.add(state, FileChooser, "onMenuHold", function(fc, item)
             -- Intercept long-press on any virtual meta leaf in list/list-image
             -- modes. In mosaic/grid mode this handler is not reached for
             -- folder items — CoverBrowser routes those through showFileDialog
@@ -1126,93 +1133,104 @@ local function _installPatches()
                 return true
             end
             return orig(fc, item)
-        end
+        end)
     end
 end
 
 local function _removePatches()
     local ok_fc, FileChooser = pcall(require, "ui/widget/filechooser")
-    if not ok_fc or not FileChooser then return end
-
-    if _patched_genitp and _orig_genItemTableFromPath then
-        FileChooser.genItemTableFromPath = _orig_genItemTableFromPath
-        _orig_genItemTableFromPath = nil ; _patched_genitp = false
-    end
-    if _patched_genit and _orig_genItemTable then
-        FileChooser.genItemTable = _orig_genItemTable
-        _orig_genItemTable = nil ; _patched_genit = false
-    end
-    if _patched_refresh and _orig_refreshPath then
-        FileChooser.refreshPath = _orig_refreshPath
-        _orig_refreshPath = nil ; _patched_refresh = false
-    end
-    if _patched_menusel and _orig_onMenuSelect then
-        FileChooser.onMenuSelect = _orig_onMenuSelect
-        _orig_onMenuSelect = nil ; _patched_menusel = false
-    end
-    if _patched_menuhold and _orig_onMenuHold then
-        FileChooser.onMenuHold = _orig_onMenuHold
-        _orig_onMenuHold = nil ; _patched_menuhold = false
-    end
-    if _patched_mandatory and _orig_getMenuItemMandatory then
-        FileChooser.getMenuItemMandatory = _orig_getMenuItemMandatory
-        _orig_getMenuItemMandatory = nil ; _patched_mandatory = false
-    end
-    if _patched_realpath and _orig_realpath then
-        ffiUtil.realpath = _orig_realpath
-        _orig_realpath = nil ; _patched_realpath = false
-    end
-    if _patched_showdialog and _orig_showFileDialog then
-        FileChooser.showFileDialog = _orig_showFileDialog
-        _orig_showFileDialog = nil ; _patched_showdialog = false
-    end
+    if ok_fc and FileChooser then HookState.release(FileChooser, PATCHES_STATE) end
 end
 
 -- ---------------------------------------------------------------------------
 -- FileManager safety patches
 -- ---------------------------------------------------------------------------
 
-local _orig_createFolder = nil
-local _orig_setHome      = nil
-local _patched_fm_safety = false
+-- Fields of the file manager that read the current folder when called without
+-- one; in the flat view they are given the folder it lists.
+local _FOLDER_ACTIONS = { "pasteFileFromClipboard", "setHome" }
 
-local function _installFMSafetyPatches()
-    if _patched_fm_safety then return end
-    local FM = _getFileManager()
-    if not FM then return end
-    _patched_fm_safety = true
-
-    _orig_createFolder = FM.createFolder
-    FM.createFolder = function(fm)
-        if fm.file_chooser and VirtualPath.isVirtual(fm.file_chooser.path) then return end
-        _orig_createFolder(fm)
-    end
-
-    _orig_setHome = FM.setHome
-    FM.setHome = function(fm, path)
-        if fm.file_chooser and VirtualPath.isVirtual(fm.file_chooser.path) then return end
-        _orig_setHome(fm, path)
+-- Wraps a menu callback so the folder actions it runs act on `folder`.
+local function _onFolder(fm, folder, fn)
+    return function(...)
+        local saved = {}
+        for _i, name in ipairs(_FOLDER_ACTIONS) do
+            saved[name] = rawget(fm, name)
+            local action = fm[name]
+            fm[name] = function(self, path, ...) return action(self, path or folder, ...) end
+        end
+        local ok, err = pcall(fn, ...)
+        for _i, name in ipairs(_FOLDER_ACTIONS) do fm[name] = saved[name] end
+        if not ok then error(err, 0) end
     end
 end
 
-local function _removeFMSafetyPatches()
-    if not _patched_fm_safety then return end
-    local FM = _getFileManager()
-    if FM then
-        if _orig_createFolder then FM.createFolder = _orig_createFolder end
-        if _orig_setHome      then FM.setHome      = _orig_setHome      end
+-- Buttons of the file manager menu in the flat view: built for the folder the
+-- view lists, without "New folder", whose folder the view would not show.
+local function _flatPlusDialogButtons(fm, orig_getPlusDialogButtons)
+    local fc      = fm.file_chooser
+    local virtual = fc.path
+    local folder  = VirtualPath.getBaseDir(virtual)
+    fc.path = folder
+    local ok, title, buttons = pcall(orig_getPlusDialogButtons, fm)
+    fc.path = virtual
+    if not ok then error(title, 0) end
+
+    local new_folder = require("gettext")("New folder")
+    for i = #buttons, 1, -1 do
+        local row = buttons[i]
+        local count = #row
+        for j = count, 1, -1 do
+            local btn = row[j]
+            if btn.text == new_folder then
+                table.remove(row, j)
+            else
+                if btn.callback then btn.callback = _onFolder(fm, folder, btn.callback) end
+                if btn.hold_callback then btn.hold_callback = _onFolder(fm, folder, btn.hold_callback) end
+            end
+        end
+        if count > 0 and #row == 0 then table.remove(buttons, i) end
     end
-    _orig_createFolder = nil
-    _orig_setHome      = nil
-    _patched_fm_safety = false
+    return title, buttons
+end
+
+local function _installFMSafetyPatches()
+    local FM = _getFileManager()
+    if not FM then return end
+    local state = HookState.acquire(FM, FM_SAFETY_STATE)
+    if not state then return end
+
+    local orig_createFolder = FM.createFolder
+    HookState.add(state, FM, "createFolder", function(fm)
+        if fm.file_chooser and VirtualPath.isVirtual(fm.file_chooser.path) then return end
+        orig_createFolder(fm)
+    end)
+
+    local orig_setHome = FM.setHome
+    HookState.add(state, FM, "setHome", function(fm, path)
+        local target = path or (fm.file_chooser and fm.file_chooser.path)
+        if target and VirtualPath.isVirtual(target) then return end
+        orig_setHome(fm, path)
+    end)
+
+    local orig_getPlusDialogButtons = FM.getPlusDialogButtons
+    HookState.add(state, FM, "getPlusDialogButtons", function(fm)
+        if fm.file_chooser and VirtualPath.isFlat(fm.file_chooser.path) then
+            return _flatPlusDialogButtons(fm, orig_getPlusDialogButtons)
+        end
+        return orig_getPlusDialogButtons(fm)
+    end)
+end
+
+local function _removeFMSafetyPatches()
+    local FM = _getFileManager()
+    if FM then HookState.release(FM, FM_SAFETY_STATE) end
 end
 
 -- ---------------------------------------------------------------------------
 -- FileManager.updateTitleBarPath patch
 -- ---------------------------------------------------------------------------
 
-local _orig_updateTitleBarPath = nil
-local _patched_tb_path = false
 
 local function _getVirtualSubtitle(path)
     if not VirtualPath.isVirtual(path) then return nil end
@@ -1236,43 +1254,36 @@ function M.getPathLabel(path)
 end
 
 local function _installTitleBarPathPatch()
-    if _patched_tb_path then return end
     local FM = _getFileManager()
     if not FM then return end
-    _patched_tb_path = true
+    local state = HookState.acquire(FM, TITLEBAR_STATE)
+    if not state then return end
 
-    _orig_updateTitleBarPath = FM.updateTitleBarPath
-    local orig = _orig_updateTitleBarPath
-    FM.updateTitleBarPath = function(fm, path)
+    local orig = FM.updateTitleBarPath
+    HookState.add(state, FM, "updateTitleBarPath", function(fm, path)
         local sub = _getVirtualSubtitle(path)
         if sub then
             orig(fm, VirtualPath.getBaseDir(path))
-            local SP = _getSuiPatches()
-            if SP and SP.setFMPathBase then
-                SP.setFMPathBase(sub, fm)
+            local Menus = _getMenus()
+            if Menus and Menus.setFMPathBase then
+                Menus.setFMPathBase(sub, fm)
             elseif fm.title_bar and fm.title_bar.setSubTitle then
                 fm.title_bar:setSubTitle(sub)
             end
             return
         end
         return orig(fm, path)
-    end
-    FM.onPathChanged = FM.updateTitleBarPath
+    end)
+    HookState.add(state, FM, "onPathChanged", FM.updateTitleBarPath)
 end
 
 local function _removeTitleBarPathPatch()
-    if not _patched_tb_path then return end
     local FM = _getFileManager()
-    if FM and _orig_updateTitleBarPath then
-        FM.updateTitleBarPath = _orig_updateTitleBarPath
-        FM.onPathChanged      = _orig_updateTitleBarPath
-    end
-    _orig_updateTitleBarPath = nil
-    _patched_tb_path = false
+    if FM then HookState.release(FM, TITLEBAR_STATE) end
 end
 
 -- ---------------------------------------------------------------------------
--- Public install / uninstall / reset
+-- Public install / uninstall
 -- ---------------------------------------------------------------------------
 
 function M.install()
@@ -1298,16 +1309,10 @@ function M.uninstall()
     MetadataSource.clearCache()
     _last_base_dir = nil
     _FM_cache   = nil
-    _SP_cache   = nil
-    _SP_tried   = false
+    _Menus_cache = nil
+    _Menus_tried = false
     _is_windows = nil
 end
 
-function M.reset()
-    MetadataSource.clearCache()
-    _last_base_dir = nil
-end
-
-Memory.onReset(M.reset)
 
 return M

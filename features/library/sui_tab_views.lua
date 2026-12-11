@@ -19,15 +19,19 @@
 --   TabViews.effectiveMode(path)                      display mode `path` is shown in
 --   TabViews.apply(fc, path)                          switch the file browser to that mode
 --   TabViews.install() / uninstall()                  apply it before every refresh of the list
+--
+-- The CoverBrowser's "Display mode" menu also lists the view of each tab.
 
 local Config      = require("infra/sui_config")
+local HookState   = require("infra/sui_hook_state")
 local SUISettings = require("infra/sui_store")
+local _           = require("infra/sui_i18n").translate
 
 local M = {}
 
 M.META_MODES = { "author", "series", "tags" }
 M.VIEWS      = { "mosaic_image", "mosaic_text", "list_image_meta", "list_only_meta", "list_image_filename" }
-M.SORTS      = { "strcoll", "natural", "sui_count" }
+M.SORTS      = { "strcoll", "natural", "sui_count", "sui_recent" }
 
 local DEFAULT_VIEW = { author = "list_only_meta", series = "list_image_meta", tags = "list_only_meta" }
 
@@ -100,8 +104,10 @@ function M.cbMode(view)
 end
 
 -- The tab (`author`/`series`/`tags`) whose top-level list `path` is. A list
--- narrowed by an earlier filter is not a tab root.
+-- narrowed by an earlier filter is not a tab root, nor a menu whose path is
+-- not a folder (the collections list has `true`).
 function M.rootMode(path)
+    if type(path) ~= "string" then return nil end
     local _base, state, dimension, level = require("features/library/sui_virtual_path").parse(path)
     if level ~= "dim_list" or not (state and #state.trail == 0) then return nil end
     for _i, mode in ipairs(M.META_MODES) do
@@ -188,20 +194,35 @@ local function _sync()
     return library
 end
 
--- The display mode chosen in the CoverBrowser's menu is the Library's. The
+local function _isView(mode)
+    for _i, view in ipairs(M.VIEWS) do
+        if view == mode then return true end
+    end
+    return false
+end
+
+-- The display mode chosen in the CoverBrowser's menu at a tab root is the
+-- tab's view; anywhere else, or the classic mode, it is the Library's. The
 -- CoverBrowser ignores a choice equal to the mode it is in, which at a tab root
--- is the tab's; so it is put back in the Library's mode first. At a tab root
--- the list is then redrawn once, in the tab's view.
-local _wrapped_cb
+-- is the tab's; so it is put back in the Library's mode first. A classic mode
+-- chosen at a tab root then redraws the list once, in the tab's view.
+-- CoverBrowser instances carrying these wrappers, held weakly so a closed
+-- file manager is not kept alive.
+local _wrapped_cbs = setmetatable({}, { __mode = "k" })
 
 local function _wrapSetDisplayMode(cb)
     if rawget(cb, "setDisplayMode") then return end
     local orig = cb.setDisplayMode
     cb.setDisplayMode = function(self, mode)
         local fc = self.ui and self.ui.file_chooser
+        local root = fc and M.rootMode(fc.path)
+        if root and _isView(mode) then
+            M.setView(root, mode)
+            return fc:refreshPath()
+        end
         local library = _sync()
         if _applied ~= library and _switch(self, library) then _applied = library end
-        if not (fc and M.rootMode(fc.path)) then return orig(self, mode) end
+        if not root then return orig(self, mode) end
         local own_refresh = rawget(self, "refreshFileManagerInstance")
         self.refreshFileManagerInstance = function() end
         local ok, err = pcall(orig, self, mode)
@@ -209,33 +230,118 @@ local function _wrapSetDisplayMode(cb)
         if not ok then error(err, 0) end
         fc:refreshPath()
     end
-    _wrapped_cb = cb
+    _wrapped_cbs[cb] = true
+end
+
+-- Items added to the file manager's "Display mode" menu, and its relabelled
+-- "Use this mode everywhere" item, kept to be taken out on uninstall.
+local _menu_patch
+
+local TAB_MENU_LABELS = {
+    author = _("Authors display mode"),
+    series = _("Series display mode"),
+    tags   = _("Tags display mode"),
+}
+
+local function _tabMenuItem(fm, mode)
+    local SortSheet = require("features/library/sui_sort_sheet")
+    local sub = {}
+    for i, option in ipairs(SortSheet.viewOptions(fm, mode)) do
+        sub[i] = {
+            text         = option.text,
+            radio        = true,
+            checked_func = function() return SortSheet.getView(fm, mode) == option.id end,
+            callback     = function() SortSheet.setView(fm, mode, option.id) end,
+        }
+    end
+    return { text = TAB_MENU_LABELS[mode], sub_item_table = sub }
+end
+
+local function _unpatchMenu()
+    local patch = _menu_patch
+    if not patch then return end
+    _menu_patch = nil
+    local sub = patch.sub
+    for i = #sub, 1, -1 do
+        for _j, item in ipairs(patch.items) do
+            if sub[i] == item then table.remove(sub, i); break end
+        end
+    end
+    if patch.label_item then patch.label_item.text = patch.label_text end
+end
+
+-- Extends the "Display mode" menu of the file manager's own menu only, not of
+-- the copies other menus build to read its items.
+local function _patchMenu(cb, menu_items)
+    local fm = cb.ui
+    local entry = menu_items.filemanager_display_mode
+    if not (fm and fm.menu and fm.menu.menu_items == menu_items
+            and type(entry) == "table" and type(entry.sub_item_table) == "table") then
+        return
+    end
+    _unpatchMenu()
+    local sub = entry.sub_item_table
+    local patch = { sub = sub, items = {} }
+    local everywhere = require("gettext")("Use this mode everywhere")
+    for _i, item in ipairs(sub) do
+        if item.text == everywhere then
+            patch.label_item, patch.label_text = item, item.text
+            item.text = _("Also use this mode in History and Collections")
+            break
+        end
+    end
+    for _i, mode in ipairs(M.META_MODES) do
+        local item = _tabMenuItem(fm, mode)
+        sub[#sub + 1] = item
+        patch.items[#patch.items + 1] = item
+    end
+    _menu_patch = patch
+end
+
+local function _wrapAddToMainMenu(cb)
+    if rawget(cb, "addToMainMenu") then return end
+    local orig = cb.addToMainMenu
+    cb.addToMainMenu = function(self, menu_items)
+        orig(self, menu_items)
+        _patchMenu(self, menu_items)
+    end
+    _wrapped_cbs[cb] = true
 end
 
 -- A tab root with items per page of its own lends them to the chooser only
 -- while its dimensions are computed, so every setting keeps reading the
--- Library's.
+-- Library's. The chooser's own instance layout, if any, still runs.
 local function _recalcWithPerPage(self, ...)
     local own = rawget(self, "files_per_page")
     self.files_per_page = self._sui_tv_per_page
-    local FileChooser = require("ui/widget/filechooser")
-    local ok, err = pcall(FileChooser._recalculateDimen, self, ...)
+    local layout = self._sui_tv_own_recalc or require("ui/widget/filechooser")._recalculateDimen
+    local ok, err = pcall(layout, self, ...)
     self.files_per_page = own
     if not ok then error(err, 0) end
 end
 
--- Returns true when the items per page of `fc` changed.
+-- Returns true when the items per page of `fc` changed. The instance layout
+-- the chooser had is kept aside while lent and put back after.
 local function _setPerPage(fc, n)
     if fc._sui_tv_per_page == n then return false end
+    if n and not fc._sui_tv_per_page then
+        fc._sui_tv_own_recalc = rawget(fc, "_recalculateDimen")
+        fc._recalculateDimen = _recalcWithPerPage
+    elseif not n then
+        fc._recalculateDimen = fc._sui_tv_own_recalc
+        fc._sui_tv_own_recalc = nil
+    end
     fc._sui_tv_per_page = n
-    fc._recalculateDimen = n and _recalcWithPerPage or nil
     return true
 end
 
 function M.apply(fc, path)
     _sync()
     local cb = _coverBrowser(fc)
-    if cb then _wrapSetDisplayMode(cb) end
+    if cb then
+        _wrapSetDisplayMode(cb)
+        _wrapAddToMainMenu(cb)
+    end
     local resized = fc and _setPerPage(fc, M.pagePerPage(path))
     local want = M.effectiveMode(path)
     local switched = want ~= _applied and _switch(cb, want)
@@ -243,31 +349,31 @@ function M.apply(fc, path)
     if (switched or resized) and fc and fc._recalculateDimen then fc:_recalculateDimen() end
 end
 
+local STATE = "_simpleui_tab_views"
+
 function M.install()
     local FileChooser = require("ui/widget/filechooser")
-    if FileChooser._sui_tv_orig_refreshPath then return end
+    local state = HookState.acquire(FileChooser, STATE)
+    if not state then return end
     local orig = FileChooser.refreshPath
-    FileChooser._sui_tv_orig_refreshPath = orig
-    FileChooser.refreshPath = function(fc, ...)
+    HookState.add(state, FileChooser, "refreshPath", function(fc, ...)
         if fc.name == "filemanager" then M.apply(fc, fc.path) end
         return orig(fc, ...)
-    end
+    end)
 end
 
 function M.uninstall()
     local FileChooser = require("ui/widget/filechooser")
-    local orig = FileChooser._sui_tv_orig_refreshPath
-    if orig then
-        FileChooser.refreshPath = orig
-        FileChooser._sui_tv_orig_refreshPath = nil
+    HookState.release(FileChooser, STATE)
+    local known = next(_wrapped_cbs)
+    for wrapped in pairs(_wrapped_cbs) do
+        wrapped.setDisplayMode = nil
+        wrapped.addToMainMenu = nil
+        _wrapped_cbs[wrapped] = nil
     end
-    local known = _wrapped_cb
-    if known then
-        known.setDisplayMode = nil
-        _wrapped_cb = nil
-    end
+    _unpatchMenu()
     local live, fm = _coverBrowser()
-    local cb = known or live
+    local cb = live or known
     local library = _sync()
     local fc = fm and fm.file_chooser
     local resized = fc and _setPerPage(fc, nil)

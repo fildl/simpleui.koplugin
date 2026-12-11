@@ -2,21 +2,9 @@
 --
 -- Depth-independent resolution of the plugin's install directory.
 --
--- Every call site used to do this inline:
---   local _plugin_dir = debug.getinfo(1, "S").source:match("^@(.+/)[^/]+/[^/]+$")
---
--- That regex just chops the last TWO path components off the source path,
--- which only gives the real plugin root when the calling file happens to
--- live exactly one folder below it (root/<file>.lua). It silently breaks
--- for any file that lives deeper, e.g. after the library refactor moved
--- sui_foldercovers.lua from root/ to features/library/: the regex resolved
--- to ".../simpleui.koplugin/features/" instead of ".../simpleui.koplugin/",
--- so every icon lookup under "<wrong-root>/icons/..." failed and the
--- fallback (blank/invisible icon) kicked in.
---
--- Fix: anchor on the literal "<name>.koplugin/" folder that KOReader
--- requires every plugin directory to be named, so resolution is correct
--- no matter how many levels deep the calling file lives.
+-- Anchors on the literal "<name>.koplugin/" folder that KOReader requires
+-- every plugin directory to be named, so resolution is correct no matter how
+-- many levels deep the calling file lives.
 
 local M = {}
 
@@ -51,19 +39,6 @@ function M.getPluginDir(level)
     end
     _cached_dir = dir
     return dir
-end
-
--- Evicts every module this plugin has loaded from package.loaded, so the
--- next require reads fresh code from disk. A loaded module belongs to the
--- plugin when a matching "<name>.lua" file exists under the plugin root.
-function M.unloadModules()
-    local lfs = require("libs/libkoreader-lfs")
-    local dir = M.getPluginDir()
-    for name in pairs(package.loaded) do
-        if type(name) == "string" and lfs.attributes(dir .. name .. ".lua", "mode") == "file" then
-            package.loaded[name] = nil
-        end
-    end
 end
 
 -- Same as getPluginDir() but WITHOUT the trailing "/" (used by call sites

@@ -1,6 +1,6 @@
 -- sui_book_rows.lua — Simple UI
 -- Book rows of the detailed list views: cover, title over series and authors,
--- and the reading progress over the file info on the right.
+-- and the reading progress over the file info pill on the right.
 --
 -- Public API:
 --   BookRows.progressText(book_info, pages, settings)   -- "4 %", "Finished – 3 pages", nil
@@ -10,11 +10,13 @@
 --   BookRows.fileInfoText(filetype, size, annotated, no_provider)
 --   BookRows.seriesLine(series, index)                  -- "NAME - 2"
 --   BookRows.authorsLine(authors)                       -- authors on one line
+--   BookRows.rowText(bookinfo, settings, filename, fallback) -- title, series, authors
 --   BookRows.build(item, dimen, opts)                   -- the row widget, or nil to keep the native row
 
 local _ = require("infra/sui_i18n").translate
 local N_ = require("infra/sui_i18n").ngettext
 local T = require("ffi/util").template
+local Text = require("infra/sui_text")
 
 local M = {}
 
@@ -109,15 +111,15 @@ local function _dotsBar(w, h, filled, big, pitch)
     return _Dots:new{ dimen = Geom:new{ w = w, h = h }, filled = filled, big = big, pitch = pitch }
 end
 
--- "EPUB  4.5 MB", with a shade mark for a book that has annotations.
+-- "EPUB · 4.5 MB", with a shade mark for a book that has annotations.
 function M.fileInfoText(filetype, size, annotated, no_provider)
     if no_provider then return size end
     local text = (annotated and "\u{2592}  " or "") .. filetype
-    return size and (text .. "  " .. size) or text
+    return size and (text .. " · " .. size) or text
 end
 
 function M.seriesLine(series, index)
-    local text = series:upper()
+    local text = Text.upper(series)
     if index then
         local n = tonumber(index)
         text = text .. " - " .. ((n and n == math.floor(n)) and tostring(math.floor(n)) or tostring(index))
@@ -130,14 +132,27 @@ function M.authorsLine(authors)
     return (authors:gsub("\n", ", "))
 end
 
+-- Title, series line and authors line of a row; a row showing `filename`
+-- has only that name. The series and authors are nil when not shown.
+function M.rowText(bookinfo, settings, filename, fallback)
+    if filename then return filename, nil, nil end
+    local series = settings.series_mode and bookinfo.series
+        and M.seriesLine(bookinfo.series, bookinfo.series_index) or nil
+    return bookinfo.title or fallback or "", series, M.authorsLine(bookinfo.authors)
+end
+
 -- Row of a known book. `opts`:
 --   book_info   the file browser's per-book info (status, percent, annotations)
 --   bookinfo    the cached metadata (title, authors, series, pages, cover)
 --   cover_slot  function(bookinfo, dimen) -> widget, slot width; nil without covers
 --   font_size   function(nominal, max) -> size scaled with the row height
 --   settings    { hide_page_info, pages_read, pages_left, hide_file_info, series_mode,
---                 progress_bar ("style" | "dots" | nil) }
+--                 progress_bar ("style" | "dots" | nil), tags }
 --   fileinfo    file type and size text, already isolated for bidi
+--   keywords    the book's tags joined by "\n", shown as pills under the
+--               authors when settings.tags is on and the row has room
+--   filename    shown as the title in place of the metadata, with no series,
+--               authors or pills
 function M.build(item, dimen, opts)
     local Font            = require("ui/font")
     local Geom            = require("ui/geometry")
@@ -156,7 +171,6 @@ function M.build(item, dimen, opts)
     local bookinfo, book_info, settings = opts.bookinfo, opts.book_info, opts.settings
     local pad    = Screen:scaleBySize(10)
     local gap    = math.max(1, Screen:scaleBySize(2))
-    local color  = SUIStyle.COLOR.text
     local title_size = math.min(SUIStyle.FS_BODY, opts.font_size(20, 24))
     local info_size  = math.max(10, math.min(SUIStyle.FS_DETAIL, title_size - 3))
     local function textHeight(size)
@@ -170,7 +184,6 @@ function M.build(item, dimen, opts)
         return UI.makeColoredText{
             text      = text,
             face      = Font:getFace(SUIStyle.FACE_REGULAR, size),
-            fgcolor   = color,
             max_width = max_width,
         }
     end
@@ -180,24 +193,38 @@ function M.build(item, dimen, opts)
     local pages = book_info.pages or bookinfo.pages
     local right = VerticalGroup:new{ align = "right" }
     local progress = not settings.hide_page_info and M.progressText(book_info, pages, settings)
+    local title, series_text, authors = M.rowText(bookinfo, settings, opts.filename, item.text)
 
-    -- With the progress bar on, the progress goes under the title and author
-    -- when the row has room for one more line; otherwise it stays on the right.
-    local bar_line = false
-    if settings.progress_bar and not settings.hide_page_info then
+    -- Whether `extra` lines under the title, series and authors all fit the row.
+    local function fitsUnder(extra)
         local heights = {}
-        if settings.series_mode and bookinfo.series then
-            heights[#heights + 1] = textHeight(math.max(9, info_size - 2))
-        end
-        if M.authorsLine(bookinfo.authors) then heights[#heights + 1] = textHeight(info_size) end
-        heights[#heights + 1] = textHeight(info_size)
-        bar_line = require("features/library/sui_list_rows").fitLines(
+        if series_text then heights[#heights + 1] = textHeight(math.max(9, info_size - 2)) end
+        if authors then heights[#heights + 1] = textHeight(info_size) end
+        for _, h in ipairs(extra) do heights[#heights + 1] = h end
+        return require("features/library/sui_list_rows").fitLines(
             dimen.h - 2 * Screen:scaleBySize(4), textHeight(title_size), heights, gap) == #heights
     end
+    -- With the progress bar on, the progress goes under the title and author
+    -- when the row has room for one more line; otherwise it stays on the right.
+    local bar_line = settings.progress_bar and not settings.hide_page_info
+        and fitsUnder({ textHeight(info_size) }) or false
+    -- The tag pills only show when the row holds them with every other line;
+    -- they never move the progress bar.
+    local tags = settings.tags and not opts.filename and require("engines/sui_tag_pills").tagList(opts.keywords) or {}
+    local pill_size = math.max(9, info_size - 2)
+    local pills_line = false
+    if #tags > 0 then
+        local extra = { require("engines/sui_tag_pills").height(pill_size) }
+        if bar_line then extra[2] = textHeight(info_size) end
+        pills_line = fitsUnder(extra)
+    end
     if progress and not bar_line then right[#right + 1] = line(progress, info_size) end
-    if not settings.hide_file_info and opts.fileinfo then
+    local wfile = not settings.hide_file_info and opts.fileinfo
+        and require("engines/sui_tag_pills").build{ tags = { opts.fileinfo }, size = pill_size,
+            color = SUIStyle.COLOR.text_primary, fill = SUIStyle.COLOR.surface_flat, max_w = dimen.w }
+    if wfile then
         if #right > 0 then right[#right + 1] = VerticalSpan:new{ width = gap } end
-        right[#right + 1] = line(opts.fileinfo, math.max(10, info_size - 1))
+        right[#right + 1] = wfile
     end
     if #right > 0 then
         right_w = right:getSize().w
@@ -211,15 +238,12 @@ function M.build(item, dimen, opts)
     local main_w = dimen.w - text_x - pad - (wright and (right_w + pad) or 0)
 
     -- Title on one line, cut with an ellipsis.
-    local series = settings.series_mode and bookinfo.series
-        and line(M.seriesLine(bookinfo.series, bookinfo.series_index), math.max(9, info_size - 2), main_w)
-    local authors = M.authorsLine(bookinfo.authors)
+    local series = series_text and line(series_text, math.max(9, info_size - 2), main_w)
     local wauthors = authors and line(BD.auto(authors), info_size, main_w)
     local wtitle = UI.makeColoredText{
-        text      = BD.auto(bookinfo.title or item.text or ""),
-        lang      = bookinfo.language,
+        text      = BD.auto(title),
+        lang      = not opts.filename and bookinfo.language or nil,
         face      = Font:getFace(SUIStyle.FACE_REGULAR, title_size),
-        fgcolor   = color,
         max_width = main_w,
     }
     local wmain = VerticalGroup:new{ align = "left", wtitle }
@@ -231,11 +255,19 @@ function M.build(item, dimen, opts)
         wmain[#wmain + 1] = VerticalSpan:new{ width = gap }
         wmain[#wmain + 1] = wauthors
     end
+    local wpills = pills_line and require("engines/sui_tag_pills").build{
+        tags = tags, size = pill_size, color = SUIStyle.COLOR.text_primary, max_w = main_w }
+    if wpills then
+        wmain[#wmain + 1] = VerticalSpan:new{ width = gap }
+        wmain[#wmain + 1] = wpills
+    end
 
     if bar_line then
         local fraction = M.barFraction(book_info)
         local info_h = textHeight(info_size)
-        local bar_w = math.floor(main_w / 2)
+        -- The bar fills the title's width left by the text beside it.
+        local wbar_text = line(M.barText(book_info, pages, settings), info_size, math.floor(main_w / 2))
+        local bar_w = main_w - pad - wbar_text:getSize().w
         local bar
         if settings.progress_bar == "dots" then
             local big = math.max(2, math.floor(info_h * 0.4))
@@ -248,7 +280,7 @@ function M.build(item, dimen, opts)
         end
         local progress_row = HorizontalGroup:new{ align = "center", bar }
         progress_row[2] = HorizontalSpan:new{ width = pad }
-        progress_row[3] = line(M.barText(book_info, pages, settings), info_size, main_w - bar_w - pad)
+        progress_row[3] = wbar_text
         wmain[#wmain + 1] = VerticalSpan:new{ width = gap }
         wmain[#wmain + 1] = progress_row
     end

@@ -6,9 +6,16 @@ SimpleUI extends KOReader's file browser. Most of these features rely on CoverBr
 
 Browse your library by **Author**, **Series** or **Tags**, from a Quick Action, the title bar or the Navigation Bar. Selections compose into a trail: authors and tags stack (AND) while a series pick replaces the previous one. Series metadata is read from the book-info cache and, when present, from Calibre's `metadata.calibre`. Comic archives (CBZ) take their title, author and series from an embedded `ComicInfo.xml`.
 
+Switching between the Authors, Series and Tags tabs is kept fast on e-readers:
+
+- A switch builds its page once and opens it on page 1.
+- The folder fans of the Series list keep their scaled covers in a small cache (3 MiB at the base memory tier), so a page shown again reads no cover from the book-info cache. The cache is emptied when the book-info cache changes.
+- The metadata behind the lists stays in memory while it does not change: listing the shown tab again only checks the files on disk again, a change of the book-info cache is compared with what is held, and `metadata.calibre` is read again only when it changes.
+- After the plugin loads (at start, or after closing a book), the data of the metadata tabs on the Navigation Bar is prepared in the background, one tab at a time, so the first switch does not wait for it.
+
 ## View and sort per tab
 
-Each tab of the library keeps its own view and sort. **Long-press a tab** to open a sheet with *View* and *Sort*, and under them the *Group by Series* toggle (and *Flat view* on the Library tab); the same options are in *Settings › Library › Views*, one submenu per tab.
+Each tab of the library keeps its own view and sort. **Long-press a tab** to open a sheet with *View* and *Sort*, and under them the *Group by Series* toggle (and *Flat view* on the Library tab); the same options are in *Settings › Library › Views*, one submenu per tab. The Collections tab has its own sheet (see [Collections list](#collections-list)).
 
 - **Library** uses KOReader's own display mode and sort, which the file browser shares.
 - **Authors**, **Series** and **Tags** each choose how their list looks (any of the file browser's views except *Classic*) and how it is ordered (alphabetical, natural or number of books, optionally reversed). Authors and Tags start as a text list, Series as a list with covers.
@@ -21,9 +28,27 @@ Each tab of the library keeps its own view and sort. **Long-press a tab** to ope
 
 The window listing the collections uses the same rows as the folders of the detailed list: the name over a line with its markers and book count ("★ · 12 books"), a chevron at the end, and the same row height. When adding a book to collections, a checkbox takes the place of the chevron. It follows *Custom Covers*: with it off the list keeps KOReader's rows. Its portrait items per page (7 by default) are set in *Settings › Library › Views › Collections › Items per Page*; an open list follows the change at once.
 
+### Collections tab
+
+With the title bar in the tabs style, a **Collections** tab can sit next to Library, Authors, Series and Tags. It is hidden by default: show it and place it in *Settings › Bars › Title Bar › Tabs and Search*. Tapping it opens the collections list with the same tabs on top and Collections active:
+
+- Another tab closes the list and switches the library to that tab. Tapping Collections again goes back to the first page.
+- The Navigation Bar stays on Library, inside a collection too, and closing the list returns to the library rather than to the Home Screen.
+- The list opened from the Navigation Bar or a Quick Action keeps its plain title.
+
+**Long-press the tab** (in the library or in the list) for its sheet:
+
+- **View** of the collections list. *Detailed list with metadata, no images* is the default and shows the rows above. The mosaic and the list with covers draw each collection as a virtual folder: a cover made of its books, in the collection's order, with its book count. An empty collection shows what an empty folder shows (the *Empty folder* cover when subfolder covers are on). The books inside a collection keep KOReader's collections display mode. The list in select mode, when adding a book to collections, always keeps its rows.
+- **Items per page** of the list views, the same setting as above.
+- **Arrange collections**, KOReader's arrangement of the list, in an Arrange window.
+
+The view is also set in *Settings › Library › Views › Collections › View*.
+
 ## Library search
 
 A fast search across the whole library by title, author, series or filename, using the plugin's own cache instead of walking the filesystem on every query (unlike KOReader's filename-only File Search).
+
+The search button of the library title bar opens File Search by default; *Settings › Bars › Title Bar › Search Button* switches it to this library search or, with the Calibre plugin enabled, to Calibre metadata search (books sent from Calibre only). Opened from the button, the Calibre search window takes the SimpleUI look; its results and browse lists are Calibre's own. A long press on the button shows the three searches: tapping one makes it the button's search and opens it. If the chosen search is not available, the button opens File Search.
 
 ## Flat view
 
@@ -41,10 +66,15 @@ Consecutive books of a series in a real folder are shown as one folder-like entr
 
 Custom cover art for folders in the mosaic view:
 
-- Uses the **first book cover** found inside a folder by default.
+- Uses the **first book cover** found inside a folder by default. When the folder's own books don't fill the cover, it is completed from its **subfolders**, up to 3 levels down, so a folder that only holds other folders (`Author/Series/book`) still gets a cover. *Library › Folders › Scan Subfolders for Covers* (on by default) turns this off; it does not depend on *Placeholder Cover for Empty Folders*. A book added to a subfolder shows up on the folder's cover the next time the folder is listed.
 - A **`.cover.*` image file** placed in the folder takes priority.
 - A folder whose books have no cover (or have it ignored) shows a placeholder with its name; this includes series groups and author/series/tag entries.
-- **Long-press a folder** (or a series group, or an author/series/tag entry) and choose *Set folder cover…* to pick a specific book's cover.
+- **Long-press a folder** and choose *Folder cover* for a page with everything that sets its cover:
+  - *Choose a book*: use a specific book's cover (not in a four-cover cell of the mosaic, which shows several books).
+  - *Choose cover image…*: pick an image (jpg, png, webp or gif) with the same file browser as the wallpapers. It is copied into the folder as `.cover.<ext>`, so it stays when the original moves and travels with the folder; a book chosen before is dropped so the image shows. A failed copy leaves the old image in place.
+  - *Remove cover image* (shown when the folder has one): deletes the folder's `.cover.*` after a confirmation.
+  - *Search all subfolders*: this folder looks for a cover in every subfolder level (up to 10), even with *Scan Subfolders for Covers* off. The option follows the folder when it is renamed or moved in KOReader and is dropped when the folder is deleted.
+- **Long-press a series group or an author/series/tag entry** and choose *Set folder cover* to pick a specific book's cover.
 - Optional **folder name label** with configurable position (top, centre, bottom) and style (solid or transparent background).
 - Optional **item count badge** with configurable position.
 - Optional **book stack** and **hide selection underline**.
@@ -70,6 +100,6 @@ Covers are stored with KOReader's own custom cover (`cover.*` in the book's side
 
 ## Create collections from groups
 
-From a folder, series group or author/series/tag entry you can create a collection holding its books.
+From a folder, series group or author/series/tag entry you can create a collection holding its books. A folder's connected collection includes its subfolders when *Scan Subfolders for Covers* is on.
 
 Back to the [README](../README.md).

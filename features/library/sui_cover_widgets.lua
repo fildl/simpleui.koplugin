@@ -38,12 +38,9 @@
 --   CoverWidgets.pileInset(scale)
 --       -- Total px a cover gives up on the right and bottom for its pile
 --       -- (layer steps plus the front cover's shadow).
---   CoverWidgets.buildPile(cover_w, cover_h, inset)
---       -- Two shaded layers peeking out behind a cover of cover_w × cover_h.
---   CoverWidgets.paintShadow(bb, x, y, w, h, offset)
---       -- Soft shadow around a w × h card at (x, y), cast down and to the right.
---   CoverWidgets.buildShadow(card_w, card_h, offset)
---       -- Widget wrapper around paintShadow (nil when `offset` is 0).
+--   CoverWidgets.buildPile(cover_w, cover_h, inset, shadowed)
+--       -- Two shaded layers peeking out behind a cover of cover_w × cover_h;
+--       -- the last one casts a shadow when `shadowed`.
 --   CoverWidgets.buildSpine(cover_h, inset)
 --       -- Classic spine: two vertical edge lines left of a cover.
 --   CoverWidgets.backingInset(scope, hide_stack, scale)
@@ -61,7 +58,7 @@
 --   CoverWidgets.assembleCoverWidget(item, content_widget, size, border, backing, display)
 --   CoverWidgets.buildQuadGrid(img_list, w, h, border)
 --       -- Pure 2×2 cover collage, no pile/label/badge/assembly — reusable
---       -- outside the library's mosaic context (e.g. module_collections.lua).
+--       -- outside the library's mosaic context (e.g. sui_module_collections.lua).
 --   CoverWidgets.buildQuadCover(item, img_list, border, backing, max_img_w, max_img_h, display)
 --       -- Wraps buildQuadGrid with assembleCoverWidget (mosaic's pile/label/badge).
 --   CoverWidgets.installWidget(item, widget, complete)
@@ -96,6 +93,7 @@ local UI              = require("infra/sui_core")
 local AAPaint         = require("infra/sui_aa_paint")
 local RasterCache     = require("infra/sui_raster_cache")
 local Backdrop        = require("infra/sui_backdrop")
+local Text            = require("infra/sui_text")
 local CoverShadow     = require("engines/sui_cover_shadow")
 
 local CoverWidgets = {}
@@ -226,12 +224,21 @@ function CoverWidgets.buildProgressBadgeDesc(eff_size, status, percent_finished,
         }
     end
 
+    -- content: the end state, "reading" (icon), the rounded percentage, or "" (bare).
     local start_sz = math.max(7, math.floor(eff_size * 0.26))
-    if status == "abandoned" then
+    local content = ""
+    if status == "complete" then
+        content = "complete"
+    elseif status == "abandoned" then
+        content = "abandoned"
         text_widget = fitTextWidget("\u{EAE3}", SUIStyle.FACE_ICONS, start_sz, false)
-    elseif percent_finished ~= nil and status ~= "complete" then
-        local pct = math.floor(percent_finished * 100 + 0.5)
-        text_widget = fitTextWidget(pct .. "%", SUIStyle.FACE_REGULAR, start_sz, true)
+    elseif require("features/sui_cover_elements").getProgressContent() == "icon" then
+        content = "reading"
+        text_widget = fitTextWidget(require("infra/sui_config").nerdIconChar("nerd:EB09"),
+            SUIStyle.FACE_ICONS, start_sz, false)
+    elseif percent_finished ~= nil then
+        content = math.floor(percent_finished * 100 + 0.5)
+        text_widget = fitTextWidget(content .. "%", SUIStyle.FACE_REGULAR, start_sz, true)
     end
 
     return {
@@ -239,7 +246,7 @@ function CoverWidgets.buildProgressBadgeDesc(eff_size, status, percent_finished,
         bh               = bh,
         border           = border or SUIStyle.BADGE_BORDER_SZ,
         status           = status,
-        percent_finished = percent_finished,
+        content          = content,
         eff_size         = eff_size,
         color            = color or "dark",
         text_widget      = text_widget,
@@ -275,22 +282,13 @@ function CoverWidgets.drawProgressBadge(bb, ox, oy, desc)
         local sq_x = icon_x + math.floor((icon_w - sq) / 2)
         local sq_y = oy + fr + math.floor((rect_h - sq) / 2) + text_y_offset
         pentagonPaintCheck(bb, sq_x, sq_y, sq, text_color)
-    elseif desc.status == "abandoned" then
-        if desc.text_widget then
-            local aw_sz = desc.text_widget:getSize()
-            desc.text_widget:paintTo(bb,
-                ox + fr + math.floor((bw     - aw_sz.w) / 2),
-                oy + fr + math.floor((rect_h - aw_sz.h) / 2) + text_y_offset)
-        end
-    elseif desc.percent_finished ~= nil then
-        if desc.text_widget then
-            local tw_sz = desc.text_widget:getSize()
-            desc.text_widget:paintTo(bb,
-                ox + fr + math.floor((bw     - tw_sz.w) / 2),
-                oy + fr + math.floor((rect_h - tw_sz.h) / 2) + text_y_offset)
-        end
+    elseif desc.text_widget then
+        local tw_sz = desc.text_widget:getSize()
+        desc.text_widget:paintTo(bb,
+            ox + fr + math.floor((bw     - tw_sz.w) / 2),
+            oy + fr + math.floor((rect_h - tw_sz.h) / 2) + text_y_offset)
     end
-    -- "not started": bare pentagon, no content drawn.
+    -- No label: bare pentagon.
 end
 
 -- Outer size of the badge `desc` describes: its body plus the border all round.
@@ -300,13 +298,9 @@ function CoverWidgets.progressBadgeSize(desc)
 end
 
 -- Key of everything drawProgressBadge paints for `desc`: size, border, colour
--- and the content shown (an end state, or the rounded percentage).
+-- and the content shown.
 function CoverWidgets.progressBadgeKey(desc)
-    local content = desc.status == "complete" and "complete"
-        or desc.status == "abandoned" and "abandoned"
-        or desc.percent_finished and math.floor(desc.percent_finished * 100 + 0.5)
-        or ""
-    return table.concat({ desc.eff_size, desc.border, desc.color, content,
+    return table.concat({ desc.eff_size, desc.border, desc.color, desc.content,
         SUIStyle.isPaletteChoice(desc.color) and Accent.stamp() or "" }, "|")
 end
 
@@ -559,9 +553,9 @@ end
 -- The pile is a staircase of cards behind the front cover, each one offset
 -- down-right by `step`. The visible strip of each card is its body, shaded
 -- grey and outlined; the last card also casts the same soft shadow as a single
--- cover (see paintShadow). The shadow is `step` minus the outline, so outline
--- and shadow tile the staircase without gaps. Body and outline fade with
--- depth, so the pile recedes.
+-- cover (see CoverShadow.paintRect). The shadow is `step` minus the outline,
+-- so outline and shadow tile the staircase without gaps. Body and outline
+-- fade with depth, so the pile recedes.
 
 -- Body and outline share one fade ramp that drops by a fixed amount per layer,
 -- so every card is a constant step lighter than the one in front of it. Depth 1
@@ -619,7 +613,7 @@ function PileWidget:paintTo(bb, x, y)
     local step   = self.step
     local stroke = SUIStyle.BADGE_BORDER_SZ
     local last   = _PILE_LAYERS * step
-    CoverWidgets.paintShadow(bb, x + last, y + last, self.card_w, self.card_h, self.shadow)
+    CoverShadow.paintRect(bb, x + last, y + last, self.card_w, self.card_h, self.shadow)
     for depth = _PILE_LAYERS, 1, -1 do
         local lx, ly = x + depth * step, y + depth * step
         bb:paintRect(lx, ly, self.card_w, self.card_h, pileBodyColor(depth))
@@ -642,15 +636,16 @@ end
 
 -- Cards behind a cover of cover_w × cover_h. `inset` comes from pileInset();
 -- the widget is (cover_w + inset) × (cover_h + inset) and the caller draws
--- the cover at its top-left corner.
-function CoverWidgets.buildPile(cover_w, cover_h, inset)
+-- the cover at its top-left corner. Without `shadowed` the last card casts no
+-- shadow and its room stays empty.
+function CoverWidgets.buildPile(cover_w, cover_h, inset, shadowed)
     local stroke = SUIStyle.BADGE_BORDER_SZ
     local step   = math.floor((inset + stroke) / (_PILE_LAYERS + 1))
     if step <= stroke then return nil end
     return setmetatable({
         w = cover_w + inset, h = cover_h + inset,
         card_w = cover_w,    card_h = cover_h,
-        step = step,         shadow = step - stroke,
+        step = step,         shadow = shadowed and step - stroke or 0,
     }, PileWidget)
 end
 
@@ -726,24 +721,10 @@ function CoverWidgets.fitCover(bb, w, h, max_w, max_h, uniform, disposable)
     return image
 end
 
--- ── Cover shadow ──────────────────────────────────────────────────────────────
-
--- Soft shadow around a w × h card at (x, y), cast down and to the right. The
--- shadow itself lives in engines/sui_cover_shadow.
-function CoverWidgets.paintShadow(bb, x, y, w, h, offset)
-    CoverShadow.paintRect(bb, x, y, w, h, offset)
-end
-
--- Widget casting the shadow of a card_w × card_h card, `offset` px deep; nil
--- when `offset` is 0. The card sits at the widget's top-left corner and the
--- shadow falls down-right.
-function CoverWidgets.buildShadow(card_w, card_h, offset)
-    return CoverShadow.buildWidget(card_w, card_h, offset)
-end
-
 -- What sits behind a cover and the room it takes, as
 -- { kind, left, right, bottom } in px: the stack in the configured style, or
--- only the shadow of `scope` when the stack is hidden. The classic spine
+-- only the shadow of `scope` when the stack is hidden. The pile casts its
+-- shadow while the shadow of `scope` is on (`shadowed`). The classic spine
 -- replaces the shadow, so it is drawn alone. `scale` follows the cover's own
 -- scale (1 when omitted).
 function CoverWidgets.backingInset(scope, hide_stack, scale)
@@ -755,7 +736,10 @@ function CoverWidgets.backingInset(scope, hide_stack, scale)
         return spineInset(scale)
     end
     local pile = CoverWidgets.pileInset(scale)
-    return { kind = "pile", left = 0, right = pile, bottom = pile }
+    return {
+        kind = "pile", left = 0, right = pile, bottom = pile,
+        shadowed = SUIStyle.coverShadowEnabled(scope),
+    }
 end
 
 -- Widget drawn behind a cover of cover_w × cover_h; `inset` comes from
@@ -763,8 +747,10 @@ end
 -- cover is drawn in, `inset.left` px to the left of the cover.
 function CoverWidgets.buildBacking(cover_w, cover_h, inset)
     if inset.kind == "spine" then return CoverWidgets.buildSpine(cover_h, inset) end
-    if inset.kind == "pile"  then return CoverWidgets.buildPile(cover_w, cover_h, inset.bottom) end
-    return CoverWidgets.buildShadow(cover_w, cover_h, inset.bottom)
+    if inset.kind == "pile"  then
+        return CoverWidgets.buildPile(cover_w, cover_h, inset.bottom, inset.shadowed)
+    end
+    return CoverShadow.buildWidget(cover_w, cover_h, inset.bottom)
 end
 
 -- ── Folder-name label overlay ─────────────────────────────────────────────────
@@ -807,7 +793,10 @@ function CoverWidgets.buildFolderNameWidget(item, available_w, font_size, fgcolo
     if not item._fc_display_text then
         local text = item.text
         if text:match("/$") then text = text:sub(1, -2) end
-        text = text:gsub("(%S+)", function(w) return w:sub(1,1):upper() .. w:sub(2) end)
+        text = text:gsub("(%S+)", function(w)
+            local first = Text.cut(w, 1)
+            return Text.upper(first) .. w:sub(#first + 1)
+        end)
         item._fc_display_text = BD.directory(text)
     end
     local face, bold = Font:getFace(SUIStyle.FACE_REGULAR, font_size), true
@@ -1061,7 +1050,7 @@ end
 -- be 1px larger than the 1st/3rd when w-sep or h-sep is odd) and the
 -- separator's thickness. Extracted so that anyone who needs to preload a cover
 -- already at the exact size of each quadrant (e.g. Config.getCoverBB) can do so
--- without duplicating this calculation — see module_collections.lua ("Cover Style: Quad").
+-- without duplicating this calculation — see sui_module_collections.lua ("Cover Style: Quad").
 function CoverWidgets.computeQuadCellSizes(w, h)
     local sep = math.max(1, Screen:scaleBySize(1))
     local half_w  = math.floor((w - sep) / 2)
@@ -1075,7 +1064,7 @@ end
 -- thin lines, wrapped in a bordered FrameContainer of w×h plus `border` on
 -- every side. No pile, no label, no badge, no dependency on a mosaic
 -- `item`/`display` — safe to call from any context that just wants a
--- quad-cover thumbnail of a given size (e.g. module_collections.lua's
+-- quad-cover thumbnail of a given size (e.g. sui_module_collections.lua's
 -- "Cover Style: Quad").
 --
 -- img_list: up to 4 entries, each { file = <path> } or { data = <blitbuffer> }.
@@ -1101,7 +1090,7 @@ function CoverWidgets.buildQuadGrid(img_list, w, h, border)
             -- pre-scaled to exactly cw×ch by Config.getCoverBB, so
             -- ImageWidget won't need to re-render it and will otherwise
             -- free the cache's own buffer on widget teardown — see
-            -- module_collections.lua's getBookCover for the same guard).
+            -- sui_module_collections.lua's getBookCover for the same guard).
             if c.data  then
                 img_opts.image            = c.data
                 img_opts.image_disposable = false

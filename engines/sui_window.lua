@@ -296,6 +296,11 @@ end
 ---                    mirror of the bottom-right one. `glyph` comes from
 ---                    SUIStyle.icon(). `label`, read on every repaint, turns
 ---                    the square into a pill with the text beside the glyph.
+---   left_aux_btn   { glyph = string, label = string | nil,
+---                    on_tap = function(ctx) } | nil
+---                  — button right of left_btn (or in its place without
+---                    one), drawn on the root screen only; `label` turns it
+---                    into a pill like left_btn's
 ---   nav_path       { {id, params}, ... } | nil — screens pushed on top of the
 ---                                  root before the first paint
 ---   width          number | nil  — px (default: 5/6 of screen)
@@ -359,33 +364,40 @@ function SUIWindow.defaultHeight()
     return math.floor((select(2, UI.getPortraitDims())) * 23 / 30)
 end
 
+-- Sizes `win` for the current screen: a window `width` x `height` portrait
+-- pixels (nil: the defaults), shrunk by the landscape factor.
+--
+-- In landscape, shrink the modal by the same factor the home screen uses
+-- to fit its two-column spread (single source of truth: UI.getLandscapeFactor),
+-- so a window opened while rotated looks proportionate to one instead of
+-- stretching across almost the entire long axis of the screen.
+--
+-- The base size that factor gets applied to must be the *notional
+-- portrait* size, not the current (possibly rotated) sw/sh: in landscape,
+-- sw is the long axis and sh is the short axis, swapped relative to
+-- portrait. Deriving modal_w/modal_h straight from sw/sh applies the
+-- shrink on top of an already-swapped axis, squashing height instead of
+-- scaling both axes down uniformly. opts.width/opts.height, when passed
+-- explicitly by callers, are likewise expected to be portrait-based.
+local function _applyGeometry(win, width, height)
+    local landscape_factor = UI.getLandscapeFactor()
+    win._scale         = landscape_factor
+    win._base_w, win._modal_w, win._pad_h, win._inner_w = _frameWidths(width)
+    win._modal_h       = math.floor((height or SUIWindow.defaultHeight()) * landscape_factor)
+    win._screen_w      = Screen:getWidth()
+    win._screen_h      = Screen:getHeight()
+    win._pad_v         = math.floor(Size.padding.large * landscape_factor)
+end
+
 function SUIWindow:new(opts)
     assert(type(opts.screens) == "table" and type(opts.screens.__root__) == "function",
         "SUIWindow:new — opts.screens.__root__ (function) is required")
 
     local o = setmetatable({}, SUIWindow)
 
-    local sw = Screen:getWidth()
-    local sh = Screen:getHeight()
-    -- In landscape, shrink the modal by the same factor the home screen uses
-    -- to fit its two-column spread (single source of truth: UI.getLandscapeFactor),
-    -- so a window opened while rotated looks proportionate to one instead of
-    -- stretching across almost the entire long axis of the screen.
-    --
-    -- The base size that factor gets applied to must be the *notional
-    -- portrait* size, not the current (possibly rotated) sw/sh: in landscape,
-    -- sw is the long axis and sh is the short axis, swapped relative to
-    -- portrait. Deriving modal_w/modal_h straight from sw/sh applies the
-    -- shrink on top of an already-swapped axis, squashing height instead of
-    -- scaling both axes down uniformly. opts.width/opts.height, when passed
-    -- explicitly by callers, are likewise expected to be portrait-based.
-    local landscape_factor = UI.getLandscapeFactor()
-    o._scale         = landscape_factor
-    o._base_w, o._modal_w, o._pad_h, o._inner_w = _frameWidths(opts.width)
-    o._modal_h       = math.floor((opts.height or SUIWindow.defaultHeight()) * landscape_factor)
-    o._screen_w      = sw
-    o._screen_h      = sh
-    o._pad_v         = math.floor(Size.padding.large   * landscape_factor)
+    o._opt_width     = opts.width
+    o._opt_height    = opts.height
+    _applyGeometry(o, opts.width, opts.height)
     o._navpager_mode = opts.navpager_mode == true
     o._bottom_inset  = opts.bottom_inset or 0
     -- When true, the window shrinks to fit page 1's content instead of
@@ -419,6 +431,7 @@ function SUIWindow:new(opts)
     o._icon          = opts.icon or (o._has_settings_btn and "settings" or nil)
     o._action_btn    = opts.action_btn
     o._left_btn      = opts.left_btn
+    o._left_aux_btn  = opts.left_aux_btn
     o._corner_btn_rects = nil
     o._name          = opts.name or "sui_win_unnamed"
     -- When true, _buildTitleBar/_rebuildFrame skip the TitleBar entirely (no
@@ -553,7 +566,12 @@ function SUIWindow:show()
             if region then
                 UIManager:setDirty(nil, function() return "ui", region end)
             end
-            if not win._closed then win:close() end
+            if not win._closed and not win._reorienting then win:close() end
+        end
+        -- A rotation is applied after this event has gone down the stack,
+        -- and may reopen screens over this window.
+        function self._wrapper:onSetRotationMode()
+            SUIWindow._scheduleReorient()
         end
     end
 
@@ -565,12 +583,9 @@ function SUIWindow:show()
             PrevPage = { { "Left" } },
         }
         -- Mirrors the title bar's left-chevron/close-X split (see
-        -- _buildTitleBar's left_cb): the physical Back key used to always
-        -- fully close the window, even mid-navigation, which meant keyboard
-        -- users had no way to step back one level the way the chevron lets
-        -- touch users do — Back either goes to the previous dot-bar page,
-        -- or pops one nav level, and only fully closes at the root, same
-        -- priority order as the chevron.
+        -- _buildTitleBar's left_cb): the physical Back key goes to the
+        -- previous dot-bar page, or pops one nav level, and only fully
+        -- closes at the root, same priority order as the chevron.
         function self._wrapper:onClose()
             if win._current_page > 1 then
                 win._current_page = win._current_page - 1
@@ -840,6 +855,37 @@ function SUIWindow.closeAll()
     end
 end
 
+--- Lays the window out again for the current screen size and shows it on
+--- top, on the same screen and page. No-op when the size has not changed.
+function SUIWindow:_reorient()
+    if self._closed or not self._wrapper then return end
+    if Screen:getWidth() == self._screen_w and Screen:getHeight() == self._screen_h then return end
+    self._reorienting = true
+    UIManager:close(self._wrapper)
+    self._reorienting = nil
+    local instances = SUIWindow._open_instances
+    for i = #instances, 1, -1 do
+        if instances[i] == self then table.remove(instances, i); break end
+    end
+    _applyGeometry(self, self._opt_width, self._opt_height)
+    self._first_paint_done   = false
+    self._last_fit_screen_id = nil
+    self:show()
+end
+
+--- Once the rotation in progress is applied, lays every open window out
+--- again, in the order they were opened, so they keep their stacking.
+function SUIWindow._scheduleReorient()
+    if SUIWindow._reorient_pending then return end
+    SUIWindow._reorient_pending = true
+    UIManager:nextTick(function()
+        SUIWindow._reorient_pending = nil
+        local instances = {}
+        for i, window in ipairs(SUIWindow._open_instances) do instances[i] = window end
+        for _, window in ipairs(instances) do window:_reorient() end
+    end)
+end
+
 --- Closes the window.
 function SUIWindow:close()
     if self._closed then return end
@@ -873,7 +919,7 @@ function SUIWindow:close()
         if type(stack) ~= "table" then return end
         for i = #stack, 1, -1 do
             local w = stack[i] and stack[i].widget
-            if w and w.name == "homescreen" then
+            if w and w.name == "homescreen" and not w._parked then
                 w.dithered = nil
                 UIManager:setDirty(w, "ui")
                 break
@@ -893,12 +939,12 @@ function SUIWindow:close()
             if ok_cfg and Config2 and Config2.getNavpagerState then
                 has_prev, has_next = Config2.getNavpagerState()
             end
-            local patches = package.loaded["infra/sui_patches"]
+            local Menus = package.loaded["infra/patches/sui_menus_patches"]
             local target
-            if patches and patches._getNavbarTarget then
+            if Menus then
                 local fm_mod  = package.loaded["apps/filemanager/filemanager"]
                 local fm_inst = fm_mod and fm_mod.instance
-                target = patches._getNavbarTarget(fm_inst)
+                target = Menus._getNavbarTarget(fm_inst)
             else
                 local UI = package.loaded["infra/sui_core"]
                 local stack = UI and UI.getWindowStack and UI.getWindowStack()
@@ -1251,7 +1297,7 @@ function SUIWindow:_rebuildFrame(ctx, items)
         end
     end
 
-    local corner_btn, left_btn
+    local corner_btn, left_btn, aux_btn
     if self._has_settings_btn then
         corner_btn = {
             glyph  = SUIStyle.icon("settings"),
@@ -1275,15 +1321,29 @@ function SUIWindow:_rebuildFrame(ctx, items)
             on_tap = function() left.on_tap(ctx) end,
         }
     end
+    if self:_hasLeftAuxBtn() then
+        local aux = self._left_aux_btn
+        aux_btn = {
+            glyph  = aux.glyph,
+            label  = aux.label,
+            on_tap = function() aux.on_tap(ctx) end,
+        }
+    end
     self._corner_btn_rects = {}
-    if corner_btn or left_btn then
+    if corner_btn or left_btn or aux_btn then
         final_widget = OverlapGroup:new{
             dimen = Geom:new{ w = self._inner_w, h = inner_h },
             final_widget,
         }
         -- Left first, so the focus ring follows the visual order.
+        local left_x = 0
         if left_btn then
-            final_widget[#final_widget + 1] = self:_buildCornerButton(left_btn, inner_h, dot_h, "left")
+            local btn = self:_buildCornerButton(left_btn, inner_h, dot_h, "left")
+            final_widget[#final_widget + 1] = btn
+            left_x = btn.dimen.w + SZ(Screen:scaleBySize(8))
+        end
+        if aux_btn then
+            final_widget[#final_widget + 1] = self:_buildCornerButton(aux_btn, inner_h, dot_h, "left", left_x)
         end
         if corner_btn then
             final_widget[#final_widget + 1] = self:_buildCornerButton(corner_btn, inner_h, dot_h, "right")
@@ -1338,7 +1398,6 @@ function SUIWindow:_repaint()
     _sui_scale = self._scale
     local win   = self
     local frame = self:_navCurrent()
-    logger.dbg("SUIWindow:_repaint screen='" .. tostring(frame.id) .. "'")
 
     -- D-pad focus registry: rebuilt fresh every repaint (screens rebuild
     -- their whole widget tree every time, same as everything else here).
@@ -1502,14 +1561,14 @@ function SUIWindow:_updateNavbarArrows()
     local has_next = self._current_page < self._total_pages
 
     -- Find the fullscreen widget that owns the navbar bar.
-    -- Use _getNavbarTarget from sui_patches if available (matches existing logic),
+    -- Use Menus._getNavbarTarget if available (matches existing logic),
     -- otherwise fall back to walking the stack for _navbar_container.
     local target
-    local patches = package.loaded["infra/sui_patches"]
-    if patches and patches._getNavbarTarget then
+    local Menus = package.loaded["infra/patches/sui_menus_patches"]
+    if Menus then
         local fm_mod  = package.loaded["apps/filemanager/filemanager"]
         local fm_inst = fm_mod and fm_mod.instance
-        target = patches._getNavbarTarget(fm_inst)
+        target = Menus._getNavbarTarget(fm_inst)
     else
         local UI = package.loaded["infra/sui_core"]
         local stack = UI and UI.getWindowStack and UI.getWindowStack()
@@ -1723,9 +1782,14 @@ function SUIWindow:_hasLeftBtn()
     return self._left_btn ~= nil and #self._nav_stack == 1
 end
 
+-- True when the button right of the bottom-left one is shown (root screen only).
+function SUIWindow:_hasLeftAuxBtn()
+    return self._left_aux_btn ~= nil and #self._nav_stack == 1
+end
+
 -- True when a corner button occupies the page-dot row on the current screen.
 function SUIWindow:_hasCornerBtn()
-    return self._has_settings_btn or self:_hasActionBtn() or self:_hasLeftBtn()
+    return self._has_settings_btn or self:_hasActionBtn() or self:_hasLeftBtn() or self:_hasLeftAuxBtn()
 end
 
 -- Corner controls and toolbar buttons share one size and corner radius.
@@ -1804,12 +1868,13 @@ end
 
 -- Anchors a square button to the bottom-right ("right") or bottom-left
 -- ("left") corner of the inner area, vertically centred in the page-dot row.
--- `spec` is a SquareButton spec. The button's horizontal span is recorded so
--- the dot bar lets taps on it through.
-function SUIWindow:_buildCornerButton(spec, inner_h, dot_h, side)
+-- `spec` is a SquareButton spec; `left_x` shifts a left button right of the
+-- corner. The button's horizontal span is recorded so the dot bar lets taps on
+-- it through.
+function SUIWindow:_buildCornerButton(spec, inner_h, dot_h, side, left_x)
     local btn      = SUIWindow.SquareButton(spec)
     local btn_w    = btn.dimen.w
-    local offset_x = (side == "left") and 0 or (self._inner_w - btn_w)
+    local offset_x = (side == "left") and (left_x or 0) or (self._inner_w - btn_w)
     local offset_y = inner_h - dot_h + math.floor((dot_h - btn.dimen.h) / 2)
     btn.overlap_offset = { offset_x, offset_y }
     local rects = self._corner_btn_rects
@@ -2245,6 +2310,7 @@ end
 ---   show_chevron bool          — default false
 ---   title_face   Face|nil      — override font face for the title text
 ---   on_delete    function|nil
+---   delete_icon  string|nil    — SUIStyle icon key for the on_delete button; default "delete"
 ---   on_tap       function|nil
 ---   on_hold      function|nil
 ---   separator    bool          — separator line below (default true)
@@ -2380,7 +2446,7 @@ function SUIWindow.ListRow(opts)
 
         if has_delete then
             table.insert(right_hg, SUIWindow.Input.iconButton{
-                icon   = "delete",
+                icon   = opts.delete_icon or "delete",
                 w      = _CHEVRON_W() * 2,
                 h      = left_h,
                 on_tap = opts.on_delete,
@@ -2392,15 +2458,22 @@ function SUIWindow.ListRow(opts)
         end
 
         if has_value then
+            -- A mark or icon after the value is kept apart from it by the
+            -- gap the chevron has.
+            local val_gap = (opts.checked ~= nil or (opts.right_icon and opts.right_icon ~= ""))
+                and SZ(Screen:scaleBySize(6)) or 0
             table.insert(right_hg, RightContainer:new{
                 dimen = Geom:new{ w = val_w, h = left_h },
-                UI.makeAccentText({
-                    text                   = opts.right_value,
-                    face                   = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL)),
-                    max_width              = val_w,
-                    alignment              = "right",
-                    truncate_with_ellipsis = true,
-                }, _clrPrimary()),
+                HorizontalGroup:new{ align = "center",
+                    UI.makeAccentText({
+                        text                   = opts.right_value,
+                        face                   = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL)),
+                        max_width              = val_w - val_gap,
+                        alignment              = "right",
+                        truncate_with_ellipsis = true,
+                    }, _clrPrimary()),
+                    HorizontalSpan:new{ width = val_gap },
+                },
             })
         end
 
@@ -3084,7 +3157,10 @@ function SUIWindow.MonthDropdown(opts)
     return SUIWindow.PeriodDropdown{
         inner_w = opts.inner_w,
         compact = opts.compact,
-        label   = DateNames.monthFull()[selected.month] .. " " .. selected.year,
+        label   = (_("{month} {year}"):gsub("{([%w_]+)}", {
+            month = DateNames.monthFull()[selected.month],
+            year  = tostring(selected.year),
+        })),
         on_open = function(anchor)
             SUIWindow.MonthPicker{
                 anchor    = anchor,
@@ -3438,12 +3514,8 @@ function SUIWindow.MenuTable(opts)
             -- row also has a sub_item_table(_func) and regardless of what
             -- that sub-menu looks like (radio or plain callback items) — a
             -- developer who wrote value_func always meant for it to be
-            -- shown. (Previously gated behind `sub == nil or
-            -- _hasDirectRadios()`, which silently dropped value_func for
-            -- any row whose sub-menu wasn't made of direct `radio = true`
-            -- children — e.g. Config.makeCoverHoldModeItem's "Long Press"
-            -- row, whose two-option sub-menu uses plain checked_func
-            -- without radio=true.)
+            -- shown (e.g. Config.makeCoverHoldModeItem's "Long Press" row,
+            -- whose sub-menu uses plain checked_func without radio = true).
             local ok, v = pcall(item.value_func)
             if ok and v then right_value = tostring(v) end
         elseif item.sub_item_table_func ~= nil or item.sub_item_table ~= nil then

@@ -1,4 +1,4 @@
--- sui_settings.lua — Simple UI
+-- sui_store.lua — Simple UI
 -- Dedicated settings store for all SimpleUI preferences.
 --
 -- Settings are persisted to:
@@ -95,6 +95,8 @@ end
 -- they were built at, so a single integer check tells them whether any
 -- setting changed.
 local _generation = 0
+-- True while a setNoFlush()/delNoFlush() write is not on disk yet.
+local _unflushed = false
 
 local function _write(key, value)
     _generation = _generation + 1
@@ -138,7 +140,7 @@ function SUISettings:set(key, value)
     -- LuaSettings:saveSetting() only updates in-memory data; KOReader does
     -- NOT automatically flush our file on exit (only G_reader_settings gets
     -- that treatment).  Flush here so every write is immediately durable.
-    if _store then _store:flush() end
+    SUISettings:flush()
 end
 
 --- Write a value to the in-memory settings table WITHOUT flushing to disk.
@@ -156,18 +158,20 @@ end
 --- pending settings, including any written via this method).
 function SUISettings:setNoFlush(key, value)
     _write(key, value)
+    _unflushed = true
 end
 
 --- Delete a value from the in-memory settings table WITHOUT flushing to disk.
 --- Companion to :setNoFlush() for the same latency-sensitive use case.
 function SUISettings:delNoFlush(key)
     _write(key, nil)
+    _unflushed = true
 end
 
 --- Delete a key and persist to disk immediately.
 function SUISettings:del(key)
     _write(key, nil)
-    if _store then _store:flush() end
+    SUISettings:flush()
 end
 
 --- Returns true only when the stored value is the boolean true.
@@ -188,7 +192,13 @@ end
 function SUISettings:flush()
     if _store then
         _store:flush()
+        _unflushed = false
     end
+end
+
+--- Writes to disk only when setNoFlush()/delNoFlush() left writes pending.
+function SUISettings:flushPending()
+    if _unflushed then SUISettings:flush() end
 end
 
 -- ---------------------------------------------------------------------------
@@ -225,7 +235,9 @@ end
 --   {
 --     initialised = true,            -- a full reconcile has run
 --     books = {
---       ["<partial md5>"] = {        -- a book tracked from its sidecar
+--       ["<partial md5>"] = {        -- a book tracked from its sidecar; keyed
+--                                    -- "<partial md5>#<n>" when a different
+--                                    -- book holds the same md5
 --         title, authors   strings
 --         finished         completion date "YYYY-MM-DD", or just "YYYY"
 --                          when only the year is known; nil when unknown

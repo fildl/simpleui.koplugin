@@ -3,19 +3,22 @@
 --
 -- PUBLIC API
 --   QSBar.install()          — called from main.lua:onInit  (once per session)
---   QSBar.uninstall()        — called from main.lua:onTeardown
 --   QSBar.makeMenuItems(ctx_menu) → KOReader item table for Bars → Quick Settings Bar
 --
 -- HOW IT WORKS
 --   1. install() monkey-patches TouchMenu:updateItems and
 --      TouchMenu:onTapCloseAllMenus so that when the panel tab is active the
 --      normal item list is replaced by a row of action-button widgets.
---   2. A panel tab entry  { icon="...", remember=false, _sui_qs_panel=true }
---      is inserted as the first tab of the reader and file-browser menus by a
---      step registered in the shared menu hooks (infra/sui_menu_hooks.lua).
+--      TouchMenu:onShowingReader closes the panel (and the reader's bottom
+--      menu) when a book opens from a dialog it left open.
+--   2. A panel tab entry  { icon="...", remember=false, _sui_qs_panel=true,
+--      _sui_qs_target=<menu> } is inserted as the first tab of the reader and
+--      file-browser menus by a step registered in the shared menu hooks
+--      (infra/sui_menu_hooks.lua). The target picks the panel's layout.
 --      The same step can open those menus directly on the panel.
 --   3. Action buttons are built from the user-configured slots stored under
---      "simpleui_qs_bar_slots".  Execution delegates to QA.execute().
+--      "simpleui_qs_bar_slots".  Taps that close the panel go
+--      through plugin:_activateAction; taps that keep it open run QA.execute.
 --   4. The panel has two layouts. Classic (always used in the file browser)
 --      spreads the buttons over the width, above the optional sliders. Book
 --      (reader only) shows the open book's cover beside its title, author,
@@ -67,11 +70,12 @@ local InputContainer    = require("ui/widget/container/inputcontainer")
 local GestureRange      = require("ui/gesturerange")
 local Event             = require("ui/event")
 
-local BookStats   = require("infra/sui_book_stats")
+local BookStats   = require("infra/stats/sui_stats_book")
 local SUISettings = require("infra/sui_store")
 local Backdrop    = require("infra/sui_backdrop")
 local SUIStyle    = require("features/sui_style")
 local MenuHooks   = require("infra/sui_menu_hooks")
+local HookState   = require("infra/sui_hook_state")
 local _           = require("infra/sui_i18n").translate
 local N_          = require("infra/sui_i18n").ngettext
 
@@ -89,10 +93,10 @@ local function _SUISlider()
     return package.loaded["engines/sui_slider"] or require("engines/sui_slider")
 end
 local function _SH()
-    return package.loaded["modules/module_books_shared"] or require("modules/module_books_shared")
+    return package.loaded["modules/sui_module_books_shared"] or require("modules/sui_module_books_shared")
 end
 local function _CritterRow()
-    return package.loaded["modules/critter/panel_row"] or require("modules/critter/panel_row")
+    return package.loaded["modules/critter/sui_panel_row"] or require("modules/critter/sui_panel_row")
 end
 
 local QSBar = {}
@@ -236,8 +240,8 @@ end
 -- ---------------------------------------------------------------------------
 
 local function labelFor(id)
-    local ok, entry = pcall(function() return _QA().getEntry(id) end)
-    if ok and entry then return entry.label end
+    local ok, label = pcall(function() return _QA().getMenuLabel(id) end)
+    if ok and label then return label end
     return id
 end
 
@@ -266,36 +270,19 @@ local function liveInstances()
     return fm, reader, (fm and fm._simpleui_plugin) or (reader and reader.simpleui)
 end
 
--- Closes the open reader and replays `action_id` on the file browser it
--- leaves behind.
-local function runFromReader(plugin, action_id)
-    local Patches = require("infra/sui_patches")
-    if action_id == "homescreen" then
-        Patches.closeReaderToHomescreen(plugin, false)
-    elseif action_id == "home" then
-        Patches.closeReaderToLibrary(plugin)
-    else
-        Patches.closeReaderToLibrary(plugin)
-        UIManager:scheduleIn(0.05, function()
-            local fm_new = liveInstances()
-            if not fm_new then return end
-            local plugin_new = fm_new._simpleui_plugin or plugin
-            plugin_new:_navigate(action_id, fm_new, _Config().loadTabConfig(), false)
-        end)
-    end
-end
-
 -- Runs `action_id` for a tap on the panel. Returns true when the menu stays
 -- open (in-place actions) and false when the tap closes it.
 local function runAction(touch_menu, action_id)
     local is_in_place = _QA().isInPlace(action_id)
-    local stay_open   = is_in_place
-        and not action_id:match("^custom_qa_%d+$")
-        and action_id ~= "sui_win_settings"
+    -- Built-in in-place actions keep the panel open (their windows are
+    -- popups over it); anything else closes it and goes through the router
+    -- (custom and external actions may send events that need the panel gone).
+    local stay_open   = is_in_place and _QA().isBuiltin(action_id)
 
     local fm, _reader, plugin = liveInstances()
 
     if stay_open then
+        -- Run here and refresh the panel items.
         safeExecute(action_id, { plugin = plugin, fm = fm })
         touch_menu:updateItems()
         return true
@@ -309,17 +296,6 @@ local function runAction(touch_menu, action_id)
             return
         end
 
-        if reader then
-            -- In-place actions run against the current UI (ReaderUI when no
-            -- FileManager is live) and never navigate.
-            if is_in_place then
-                safeExecute(action_id, { plugin = plugin_live, fm = fm_live or reader })
-            else
-                runFromReader(plugin_live, action_id)
-            end
-            return
-        end
-
         local fm_self = fm_live
         local stack = UI.getWindowStack()
         for i = #stack, 1, -1 do
@@ -329,7 +305,7 @@ local function runAction(touch_menu, action_id)
                 break
             end
         end
-        plugin_live:_navigate(action_id, fm_self, _Config().loadTabConfig(), false)
+        plugin_live:_activateAction(action_id, fm_self or reader)
     end)
     return false
 end
@@ -420,8 +396,9 @@ local function buildActionWidgets(touch_menu, refs, makeButton)
     for _i, action_id in ipairs(getSlots()) do
         local group, frame = makeButton(action_id)
         table.insert(refs.buttons, {
-            widget   = frame,
-            callback = function() return runAction(touch_menu, action_id) end,
+            widget    = frame,
+            action_id = action_id,
+            callback  = function() return runAction(touch_menu, action_id) end,
         })
         widgets[#widgets + 1] = group
         focus_row[#focus_row + 1] = UI.makeFocusable(frame)
@@ -531,12 +508,27 @@ local function progressBar(channel, width, height, value, ctx)
     }
 end
 
+-- Button progress bar kept out of the key focus: without a focus layout of
+-- its own it leaves the focus moves to the menu, which steps over it.
+local FocuslessButtonProgress
+local function focuslessButtonProgress()
+    if not FocuslessButtonProgress then
+        local ButtonProgressWidget = require("ui/widget/buttonprogresswidget")
+        FocuslessButtonProgress = ButtonProgressWidget:extend{}
+        function FocuslessButtonProgress:update()
+            ButtonProgressWidget.update(self)
+            self.layout = nil
+        end
+        function FocuslessButtonProgress:refocusWidget() end
+    end
+    return FocuslessButtonProgress
+end
+
 -- Row of step buttons; it handles its own taps.
 local function stepBar(channel, width, height, value, ctx)
-    local ButtonProgressWidget = require("ui/widget/buttonprogresswidget")
     local count, stride = barSegments(channel)
     local position = math.floor(value / stride)
-    local widget = ButtonProgressWidget:new{
+    local widget = focuslessButtonProgress():new{
         width            = width,
         height           = height,
         font_size        = SUIStyle.FS_SUBTITLE,
@@ -603,7 +595,8 @@ local function warmthChannel()
 end
 
 -- Step controls of a slider row, by style. A builder takes the `show_parent`
--- of the menu and the `actions` of the three controls (minus, plus, top) and
+-- of the menu and the `actions` of the three controls (minus, plus, top, and
+-- minus_hold and plus_hold for a long press on minus and plus) and
 -- returns them with the `gap` kept between the bar and its neighbours, the
 -- `top_gap` before the top control, the `height` of the row and, when the
 -- style draws its own bar, the `bar` builder. A style without a top control
@@ -613,18 +606,19 @@ local CONTROLS = {
     [SLIDER_STYLE.CLASSIC] = function(show_parent, actions)
         local Button  = require("ui/widget/button")
         local small_w = Screen:scaleBySize(40)
-        local function button(text, width, callback)
+        local function button(text, width, callback, hold_callback)
             return Button:new{
-                text        = text,
-                width       = width,
-                show_parent = show_parent,
-                callback    = callback,
+                text          = text,
+                width         = width,
+                show_parent   = show_parent,
+                callback      = callback,
+                hold_callback = hold_callback,
             }
         end
-        local minus = button("−", small_w, actions.minus)
+        local minus = button("−", small_w, actions.minus, actions.minus_hold)
         return {
             minus   = minus,
-            plus    = button("＋", small_w, actions.plus),
+            plus    = button("＋", small_w, actions.plus, actions.plus_hold),
             top     = button(_("Max"), Screen:scaleBySize(50), actions.top),
             gap     = Screen:scaleBySize(4),
             top_gap = Screen:scaleBySize(4),
@@ -669,9 +663,11 @@ local function buildSlider(touch_menu, width, refs, channel)
     end
 
     local controls = CONTROLS[getSliderStyle()](show_parent, {
-        minus = function() apply(current - 1) end,
-        plus  = function() apply(current + 1) end,
-        top   = function() apply(channel.max) end,
+        minus      = function() apply(current - 1) end,
+        plus       = function() apply(current + 1) end,
+        top        = function() apply(channel.max) end,
+        minus_hold = function() apply(channel.min) end,
+        plus_hold  = function() apply(channel.max) end,
     })
 
     local font_size = sliderFontSize()
@@ -1023,15 +1019,18 @@ end
 
 -- Exit button: the icon of the action buttons followed by the text, in a frame
 -- of their shape. The extra space after the text balances the icon's inner
--- margin. It activates the reader menu's native "file browser" tab,
+-- margin. It runs the callback of the reader menu's native "file browser" tab,
 -- the single path that honours the configured book-close destination, also
--- when the user has hidden that tab from the menu. nil when the menu has no
--- such tab.
-local function buildBookExitButton(touch_menu, refs, m)
-    local tab_index = tabIndexBy(touch_menu, "id", "filemanager")
-    local hidden_tab = not tab_index
-        and require("features/sui_menu_hide").findHiddenTab(touch_menu.tab_item_table, "filemanager")
-    if not tab_index and not hidden_tab then return nil end
+-- when the user has hidden that tab from the menu. The tab is looked up in the
+-- reader menu's own tabs, whatever object hosts the panel. nil when the menu
+-- has no such tab.
+local function buildBookExitButton(touch_menu, ui, refs, m)
+    local tabs = ui.menu and ui.menu.tab_item_table
+    if not tabs then return nil end
+    local tab_index = tabIndexBy(ui.menu, "id", "filemanager")
+    local fm_tab = tab_index and tabs[tab_index]
+        or require("features/sui_menu_hide").findHiddenTab(tabs, "filemanager")
+    if not fm_tab then return nil end
 
     local spec  = buttonSpec(m.btn_size)
     local label = _("Exit")
@@ -1055,12 +1054,8 @@ local function buildBookExitButton(touch_menu, refs, m)
     table.insert(refs.buttons, {
         widget   = frame,
         callback = function()
-            if tab_index then
-                touch_menu:switchMenuTab(tab_index)
-            else
-                if touch_menu.touch_menu_callback then touch_menu.touch_menu_callback() end
-                hidden_tab.callback()
-            end
+            if touch_menu.touch_menu_callback then touch_menu.touch_menu_callback() end
+            fm_tab.callback()
             return true -- the tab callback already closed the menu
         end,
     })
@@ -1069,14 +1064,14 @@ end
 
 -- Action buttons on the left of the text column, with the Exit button at its
 -- right end. nil when the row would be empty.
-local function buildBookActionRow(touch_menu, refs, m)
+local function buildBookActionRow(touch_menu, ui, refs, m)
     local buttons = HorizontalGroup:new{ align = "top" }
     local groups, focus_row = buildActionWidgets(touch_menu, refs, buttonFactory(m.btn_size))
     for i, group in ipairs(groups) do
         if i > 1 then table.insert(buttons, HorizontalSpan:new{ width = m.btn_gap }) end
         table.insert(buttons, group)
     end
-    local exit = buildBookExitButton(touch_menu, refs, m)
+    local exit = buildBookExitButton(touch_menu, ui, refs, m)
     if #buttons == 0 and not exit then return nil end
     if exit then
         -- Exit joins the buttons' focus row, creating it when there are no buttons.
@@ -1112,7 +1107,7 @@ local function buildBookPanel(touch_menu, ui)
     if info then
         table.insert(column, tapArea(refs, info, showBookStatus))
     end
-    local actions = buildBookActionRow(touch_menu, refs, m)
+    local actions = buildBookActionRow(touch_menu, ui, refs, m)
     if actions then
         if info then table.insert(column, VerticalSpan:new{ width = m.block_gap }) end
         table.insert(column, actions)
@@ -1158,14 +1153,14 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Layout of the panel in `menu`, plus the reader UI for the Book layout.
--- Book applies only to the reader menu of an open document with that layout
--- selected; every other menu uses the classic layout.
+-- Book applies only to the panel tab of the reader menu, with a document open
+-- and that layout selected; every other menu uses the classic layout.
 local function resolveLayout(menu)
-    if getReaderLayout() == LAYOUT.BOOK then
+    if getReaderLayout() == LAYOUT.BOOK
+            and menu.item_table._sui_qs_target == MenuHooks.TARGET.READER then
         local RUI = package.loaded["apps/reader/readerui"]
         local ui  = RUI and RUI.instance
-        if ui and ui.document and ui.doc_props
-                and ui.menu and ui.menu.tab_item_table == menu.tab_item_table then
+        if ui and ui.document and ui.doc_props then
             return LAYOUT.BOOK, ui
         end
     end
@@ -1208,14 +1203,13 @@ end
 -- ---------------------------------------------------------------------------
 -- TouchMenu monkey-patch (install / uninstall)
 -- ---------------------------------------------------------------------------
--- We keep the originals on the class itself under _sui_qs_orig_* so we can
--- restore them cleanly on uninstall without needing a module-level upvalue.
+local TOUCHMENU_STATE = "_simpleui_quicksettings"
 
 local function patchTouchMenu()
     local ok, TouchMenu = pcall(require, "ui/widget/touchmenu")
     if not ok or not TouchMenu then return end
-    if TouchMenu._sui_qs_patched then return end
-    TouchMenu._sui_qs_patched = true
+    local state = HookState.acquire(TouchMenu, TOUCHMENU_STATE)
+    if not state then return end
 
     local FocusManager = require("ui/widget/focusmanager")
     local datetime     = require("datetime")
@@ -1223,9 +1217,7 @@ local function patchTouchMenu()
 
     -- ── updateItems ─────────────────────────────────────────────────────────
     local orig_updateItems = TouchMenu.updateItems
-    TouchMenu._sui_qs_orig_updateItems = orig_updateItems
-
-    function TouchMenu:updateItems(target_page, target_item_id)
+    HookState.add(state, TouchMenu, "updateItems", function(self, target_page, target_item_id)
         -- Not our panel tab — delegate normally.
         if not (self.item_table and self.item_table._sui_qs_panel) then
             self._sui_qs_refs = nil
@@ -1295,13 +1287,11 @@ local function patchTouchMenu()
                 end
                 return refresh_type, refresh_dimen
             end)
-    end
+    end)
 
     -- ── onTapCloseAllMenus ───────────────────────────────────────────────────
     local orig_onTap = TouchMenu.onTapCloseAllMenus
-    TouchMenu._sui_qs_orig_onTap = orig_onTap
-
-    function TouchMenu:onTapCloseAllMenus(arg, ges_ev)
+    HookState.add(state, TouchMenu, "onTapCloseAllMenus", function(self, arg, ges_ev)
         if self._sui_qs_refs
                 and self.item_table
                 and self.item_table._sui_qs_panel then
@@ -1313,13 +1303,11 @@ local function patchTouchMenu()
             end
         end
         return orig_onTap(self, arg, ges_ev)
-    end
+    end)
 
     -- ── onSwipe ──────────────────────────────────────────────────────────────
     local orig_onSwipe = TouchMenu.onSwipe
-    TouchMenu._sui_qs_orig_onSwipe = orig_onSwipe
-
-    function TouchMenu:onSwipe(arg, ges_ev)
+    HookState.add(state, TouchMenu, "onSwipe", function(self, arg, ges_ev)
         if self._sui_qs_refs
                 and self.item_table
                 and self.item_table._sui_qs_panel then
@@ -1333,25 +1321,21 @@ local function patchTouchMenu()
         if orig_onSwipe then
             return orig_onSwipe(self, arg, ges_ev)
         end
-    end
-end
+    end)
 
-local function unpatchTouchMenu()
-    local TM = package.loaded["ui/widget/touchmenu"]
-    if not TM or not TM._sui_qs_patched then return end
-    if TM._sui_qs_orig_updateItems then
-        TM.updateItems           = TM._sui_qs_orig_updateItems
-        TM._sui_qs_orig_updateItems = nil
-    end
-    if TM._sui_qs_orig_onTap then
-        TM.onTapCloseAllMenus    = TM._sui_qs_orig_onTap
-        TM._sui_qs_orig_onTap    = nil
-    end
-    if TM._sui_qs_orig_onSwipe then
-        TM.onSwipe               = TM._sui_qs_orig_onSwipe
-        TM._sui_qs_orig_onSwipe  = nil
-    end
-    TM._sui_qs_patched = nil
+    -- ── onShowingReader ──────────────────────────────────────────────────────
+    -- A book opening from a dialog the panel left open closes the panel, and
+    -- in the reader its bottom menu too (as ReaderUI:switchDocument does), so
+    -- neither is left behind the new book.
+    HookState.add(state, TouchMenu, "onShowingReader", function(self)
+        if self._sui_qs_refs and self.item_table and self.item_table._sui_qs_panel then
+            self:onClose()
+            local RUI = package.loaded["apps/reader/readerui"]
+            if RUI and RUI.instance then
+                RUI.instance:handleEvent(Event:new("CloseConfigMenu"))
+            end
+        end
+    end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1360,20 +1344,30 @@ end
 -- The panel tab entry has _sui_qs_panel=true on the item_table so that
 -- the patched updateItems knows to switch to panel mode.
 
-local _panel_tab = {
-    id       = "_sui_qs_panel",  -- lets sui_style.lua's icon-slot system (Style ▸ Icons ▸ Tab Bar) reference this tab
-    icon     = "simpleui_settings",
-    remember = false,
-    -- _sui_qs_panel flag consumed by the patched updateItems
-    _sui_qs_panel = true,
+-- One descriptor per menu; `_sui_qs_target` tells the panel which menu it is
+-- drawn in, whatever object hosts the tab.
+local function makePanelTab(target)
+    return {
+        id       = "_sui_qs_panel",  -- lets sui_style.lua's icon-slot system (Style ▸ Icons ▸ Tab Bar) reference this tab
+        icon     = "simpleui_settings",
+        remember = false,
+        -- _sui_qs_panel flag consumed by the patched updateItems
+        _sui_qs_panel  = true,
+        _sui_qs_target = target,
+    }
+end
+
+local _panel_tabs = {
+    [MenuHooks.TARGET.READER] = makePanelTab(MenuHooks.TARGET.READER),
+    [MenuHooks.TARGET.FM]     = makePanelTab(MenuHooks.TARGET.FM),
 }
 
 --- Applies the user's stored icon override (Style ▸ Icons ▸ Tab Bar ▸
---- "SimpleUI Quick Settings") to the shared panel-tab descriptor, or falls
---- back to the default "simpleui_settings" icon. `_panel_tab` is the exact
---- same table object inserted by reference into both FileManagerMenu's and
---- ReaderMenu's tab_item_table, so mutating its `.icon` field here updates
---- the tab everywhere it appears, independent of injection/patch ordering.
+--- "SimpleUI Quick Settings") to the panel-tab descriptors, or falls back to
+--- the default "simpleui_settings" icon. The descriptors are inserted by
+--- reference into the menus' tab_item_table, so mutating their `.icon` field
+--- here updates the tab everywhere it appears, independent of
+--- injection/patch ordering.
 function QSBar.refreshPanelTabIcon()
     local ok_ss, SUIStyle = pcall(require, "features/sui_style")
     local override_path = ok_ss and SUIStyle and SUIStyle.getIcon("sui_tab_qs_panel")
@@ -1381,7 +1375,9 @@ function QSBar.refreshPanelTabIcon()
     if override_path and ok_ss and SUIStyle.registerTabIconName then
         name = SUIStyle.registerTabIconName("sui_tab_qs_panel", override_path)
     end
-    _panel_tab.icon = name or "simpleui_settings"
+    for _t, tab in pairs(_panel_tabs) do
+        tab.icon = name or "simpleui_settings"
+    end
 end
 
 --- Index of the panel tab in `menu.tab_item_table`, or nil when absent.
@@ -1392,10 +1388,10 @@ end
 --- Inserts the panel as the first tab. TouchMenu only auto-activates a tab
 --- with `remember = false` at index 1, so the panel must stay first to be
 --- usable as the opening tab.
-local function injectPanelTab(menu)
+local function injectPanelTab(menu, target)
     if not isEnabled() or type(menu.tab_item_table) ~= "table" then return end
     if panelTabIndex(menu) then return end
-    table.insert(menu.tab_item_table, 1, _panel_tab)
+    table.insert(menu.tab_item_table, 1, _panel_tabs[target])
 end
 
 --- Opens the menu on the panel when the user enabled that for `target`.
@@ -1437,12 +1433,6 @@ function QSBar.install()
         prepare = injectPanelTab,
         resolve = resolveOpeningTab,
     }
-end
-
--- QSBar.uninstall()
--- Called from SimpleUIPlugin:onTeardown.
-function QSBar.uninstall()
-    unpatchTouchMenu()
 end
 
 _showQSBarSettingsWindow = function(touch_menu)
@@ -1503,7 +1493,7 @@ end
 local function actionPool()
     local QA, pool = _QA(), {}
     for _i, id in ipairs(QA.allIds()) do
-        pool[#pool + 1] = { id = id, label = QA.getEntry(id).label }
+        pool[#pool + 1] = { id = id, label = QA.getMenuLabel(id) }
     end
     for _i, id in ipairs(QA.getCustomQAList()) do
         pool[#pool + 1] = { id = id, label = QA.getEntry(id).label }

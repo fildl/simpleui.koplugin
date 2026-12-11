@@ -33,13 +33,16 @@ local BookRows       = require("features/library/sui_book_rows")
 local util           = require("util")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
 local TabViews       = require("features/library/sui_tab_views")
+local HookState      = require("infra/sui_hook_state")
 local FolderFan      = require("features/library/sui_folder_fan")
 local ListRows       = require("features/library/sui_list_rows")
 local Finished       = require("features/library/sui_finished_books")
 local CoverWidgets   = require("features/library/sui_cover_widgets")
+local CoverShadow    = require("engines/sui_cover_shadow")
 local CE             = require("features/sui_cover_elements")
 local GroupCell      = require("engines/sui_group_cell")
 local RasterCache    = require("infra/sui_raster_cache")
+local FanCards       = require("features/library/sui_fan_cards")
 local Text           = require("infra/sui_text")
 local CoverOverrides = require("features/library/sui_cover_overrides")
 local GroupActions   = require("features/library/sui_group_actions")
@@ -57,6 +60,7 @@ local SK = {
     series_grouping   = "simpleui_fc_series_grouping",
     subfolder_cover   = "simpleui_fc_subfolder_cover",
     recursive_cover   = "simpleui_fc_recursive_cover",
+    deep_folders      = "simpleui_fc_deep_folders",
     captions_show     = "simpleui_fc_captions_show",
     captions_content  = "simpleui_fc_captions_content",
     legacy_title_strip  = "simpleui_fc_show_title_strip",
@@ -64,6 +68,8 @@ local SK = {
     fade_amount       = "simpleui_fc_fade_amount",
     hint_opened       = "simpleui_fc_hint_opened",
     list_progress_bar   = "simpleui_lib_list_progress_bar",
+    list_tags           = "simpleui_lib_list_tags",
+    list_file_size      = "simpleui_lib_list_file_size",
     list_progress_style = "simpleui_lib_list_progress_style",
 }
 
@@ -87,12 +93,12 @@ local _stripLookSolid = SUISettings.memoize(function()
 end)
 
 -- Filename "p(<n>)" token → page count fallback. Now lives in
--- module_books_shared.lua (SH.pageCountFromFilename) so
+-- sui_module_books_shared.lua (SH.pageCountFromFilename) so
 -- engines/sui_book_grid.lua's badges can share the exact same logic instead
 -- of a second copy. Lazy require to avoid a hard dependency at file scope
 -- (this file is loaded very early, before modules/ is guaranteed ready).
 local function _pageCountFromFilename(filepath)
-    local ok, SH = pcall(require, "modules/module_books_shared")
+    local ok, SH = pcall(require, "modules/sui_module_books_shared")
     if ok and SH and SH.pageCountFromFilename then
         return SH.pageCountFromFilename(filepath)
     end
@@ -129,6 +135,37 @@ function M.setSubfolderCover(v) _setFlag(SK.subfolder_cover, v)               en
 -- Scan up to 3 subfolder levels for a cached cover.
 function M.getRecursiveCover()  return SUISettings:isTrue(SK.recursive_cover) end
 function M.setRecursiveCover(v) _setFlag(SK.recursive_cover, v)               end
+
+-- Folders that search every subfolder level for a cover: { [dir_path] = true },
+-- loaded lazily, mutated in place, saved on every write.
+local _deep_folders
+local function _deepFolders()
+    if not _deep_folders then
+        _deep_folders = SUISettings:readSetting(SK.deep_folders) or {}
+    end
+    return _deep_folders
+end
+function M.getDeepSearch(dir_path) return _deepFolders()[dir_path] == true end
+function M.setDeepSearch(dir_path, on)
+    _deepFolders()[dir_path] = on and true or nil
+    SUISettings:saveSetting(SK.deep_folders, _deep_folders)
+end
+
+-- Moves the deep-search flags of `path` and its subfolders to `new_path`, or
+-- drops them when `new_path` is nil (folder deleted).
+local function _moveDeepSearch(path, new_path)
+    local folders, moved = _deepFolders(), {}
+    local prefix = path .. "/"
+    for dir in pairs(folders) do
+        if dir == path or dir:sub(1, #prefix) == prefix then moved[#moved + 1] = dir end
+    end
+    if #moved == 0 then return end
+    for _, dir in ipairs(moved) do
+        folders[dir] = nil
+        if new_path then folders[new_path .. dir:sub(#path + 1)] = true end
+    end
+    SUISettings:saveSetting(SK.deep_folders, folders)
+end
 
 -- Library captions: the title (and author) strip below mosaic covers.
 -- "title_author" is the default content. A restart applies a change, since
@@ -184,6 +221,19 @@ function M.getFadeAmount() return M.getFadeAmountPct() / 100 end
 M.LIST_PROGRESS_STYLES = { "style", "dots" }
 function M.getListProgressBar() return SUISettings:nilOrTrue(SK.list_progress_bar) end
 function M.setListProgressBar(on) SUISettings:saveSetting(SK.list_progress_bar, on and true or false) end
+function M.getListTags() return SUISettings:nilOrTrue(SK.list_tags) end
+function M.setListTags(on) SUISettings:saveSetting(SK.list_tags, on and true or false) end
+-- File info of the list rows shows the file size whatever the sort order
+-- (on by default); off, the sort order picks the detail shown.
+function M.getListFileSize() return SUISettings:nilOrTrue(SK.list_file_size) end
+function M.setListFileSize(on) SUISettings:saveSetting(SK.list_file_size, on and true or false) end
+-- File size of a list row, with the file browser's collection mark.
+function M.listFileSizeText(entry, path)
+    local attr = entry and entry.attr
+    local text = util.getFriendlySize((attr and attr.size) or lfs.attributes(path, "size") or 0)
+    if require("readcollection"):isFileInCollections(path) then text = "\u{2606} " .. text end
+    return text
+end
 function M.getListProgressStyle()
     return Config.readChoice(SK.list_progress_style, M.LIST_PROGRESS_STYLES, "style")
 end
@@ -245,8 +295,20 @@ local _ICON_EXISTS = lfs.attributes(_ICON_PATH, "mode") == "file"
 -- Disabled for access-time collate (directory mtime never reflects reads).
 local _itc = nil
 
-local _orig_setBookInfoCacheProperty = nil
-local _orig_genItemTableFromPath     = nil
+local ITEM_CACHE_STATE = "_simpleui_fc_item_cache"
+local STRIP_STATE      = "_simpleui_fc_strip"
+local MOSAIC_STATE     = "_simpleui_fc_mosaic"
+local LIST_STATE       = "_simpleui_fc_list"
+
+-- Item class functions the install replaces or adds.
+local MOSAIC_KEYS = {
+    "init", "update", "paintTo", "onFocus", "free",
+    "_setFolderCover", "_applyCoverPlan", "_setPlaceholderCover",
+}
+local LIST_KEYS = {
+    "update", "paintTo", "onFocus",
+    "_setListFolderText", "_setListBookRow", "_setListFolderCover", "_setListFolderFan",
+}
 
 local function _itc_invalidate() _itc = nil end
 
@@ -258,27 +320,44 @@ local function _itc_key(path, fc)
 end
 
 local function _installItemCache()
-    if FileChooser._simpleui_fc_cache_patched then return end
-    FileChooser._simpleui_fc_cache_patched = true
+    local state = HookState.acquire(FileChooser, ITEM_CACHE_STATE)
+    if not state then return end
 
     -- Invalidate when a book's status/props change so sort position stays correct.
     local ok_bl, BookList = pcall(require, "ui/widget/booklist")
     if ok_bl and BookList and BookList.setBookInfoCacheProperty then
-        _orig_setBookInfoCacheProperty = BookList.setBookInfoCacheProperty
-        BookList.setBookInfoCacheProperty = function(file, prop_name, prop_value)
+        local orig_setBookInfoCacheProperty = BookList.setBookInfoCacheProperty
+        HookState.add(state, BookList, "setBookInfoCacheProperty", function(file, prop_name, prop_value)
             _itc_invalidate()
             CoverFinder.clearListings()
-            return _orig_setBookInfoCacheProperty(file, prop_name, prop_value)
-        end
+            return orig_setBookInfoCacheProperty(file, prop_name, prop_value)
+        end)
     end
 
-    _orig_genItemTableFromPath = FileChooser.genItemTableFromPath
+    -- Deep-search flags follow folders renamed, moved or deleted in the file
+    -- manager, which reports those through the collections' path updates.
+    local ok_rc, ReadCollection = pcall(require, "readcollection")
+    if ok_rc and ReadCollection then
+        local orig_update = ReadCollection.updateItemsByPath
+        HookState.add(state, ReadCollection, "updateItemsByPath", function(rc, path, new_path)
+            _moveDeepSearch(path, new_path)
+            return orig_update(rc, path, new_path)
+        end)
+        local orig_remove = ReadCollection.removeItemsByPath
+        HookState.add(state, ReadCollection, "removeItemsByPath", function(rc, path)
+            _moveDeepSearch(path, nil)
+            return orig_remove(rc, path)
+        end)
+    end
 
-    FileChooser.genItemTableFromPath = function(fc, path)
+    local _orig_genItemTableFromPath = FileChooser.genItemTableFromPath
+
+    HookState.add(state, FileChooser, "genItemTableFromPath", function(fc, path)
         -- Bypass for non-FM instances and for _dummy=true cover-collection calls.
         if fc._dummy or fc.name ~= "filemanager" then
             return _orig_genItemTableFromPath(fc, path)
         end
+        CoverFinder.newListing()
         -- access-time collate: mtime never changes on read — disable the cache.
         if (G_reader_settings:readSetting("collate") or "strcoll") == "access" then
             _itc = nil
@@ -295,27 +374,18 @@ local function _installItemCache()
             _itc = nil
         end
         return result, readable
-    end
+    end)
 end
 
 local function _uninstallItemCache()
-    if not FileChooser._simpleui_fc_cache_patched then return end
-    FileChooser.genItemTableFromPath       = _orig_genItemTableFromPath
-    _orig_genItemTableFromPath             = nil
-    FileChooser._simpleui_fc_cache_patched = nil
-    if _orig_setBookInfoCacheProperty then
-        local ok_bl, BookList = pcall(require, "ui/widget/booklist")
-        if ok_bl and BookList then
-            BookList.setBookInfoCacheProperty = _orig_setBookInfoCacheProperty
-        end
-        _orig_setBookInfoCacheProperty = nil
-    end
+    HookState.release(FileChooser, ITEM_CACHE_STATE)
     _itc = nil
 end
 
 function M.invalidateCache()
     _itc = nil
     RasterCache.clear()
+    FanCards.clear()
 end
 
 -- Public wrapper for the FileChooser item-table cache invalidation.
@@ -353,8 +423,10 @@ end
 
 -- Books a quad folder cover is made of.
 local _QUAD_SLOTS = GroupCell.QUAD_SLOTS
--- Levels of subfolders a folder cover may be taken from.
-local _MAX_COVER_DEPTH = 3
+-- Levels of subfolders a folder cover may be taken from, and the bound for
+-- folders set to search every level.
+local _MAX_COVER_DEPTH  = 3
+local _DEEP_COVER_DEPTH = 10
 
 -- Requests are gathered per menu pass and handed to the book info store
 -- together, so a page of folders starts a single extraction job.
@@ -419,6 +491,14 @@ local function _isRealFolder(entry)
     return not (entry.is_series_group or entry.is_virtual_meta_leaf)
 end
 
+-- Whether a folder whose cover plan found no book shows the "Empty folder"
+-- placeholder: a real folder, or a virtual one that lists no book (an empty
+-- collection), while subfolder covers are on.
+local function _showsEmpty(entry, plan)
+    return plan.seen == 0 and M.getSubfolderCover()
+        and (_isRealFolder(entry) or entry.virtual_leaf_count == 0)
+end
+
 -- Ordered book paths a virtual entry takes its cover from, or nil for a real
 -- folder (`entry` may be nil for a bare path). The list is shared, read-only.
 local function _virtualCoverPaths(entry, dir_path)
@@ -432,26 +512,51 @@ local function _virtualCoverPaths(entry, dir_path)
     end
 end
 
--- Subfolder depth a cover of `style` is searched in.
-local function _coverDepth(style)
-    local recursive = M.getRecursiveCover()
-        and (style == "quad" or M.getSubfolderCover())
-    return recursive and _MAX_COVER_DEPTH or 0
+-- Subfolder depth the cover of dir_path is searched in.
+local function _coverDepth(dir_path)
+    if dir_path and M.getDeepSearch(dir_path) then return _DEEP_COVER_DEPTH end
+    return M.getRecursiveCover() and _MAX_COVER_DEPTH or 0
 end
 
 -- Cover plan of a folder cell: the books that make up the cover it shows
--- (`slots` of them), starting with `lead` when given.
-local function _planFolderCover(item, BookInfoManager, slots, depth, lead)
+-- (`slots` of them), starting with `lead` when given. `known` (optional): see
+-- CoverFinder.plan.
+local function _planFolderCover(item, BookInfoManager, slots, depth, lead, known)
     local entry, menu = item.entry, item.menu
     local paths = _virtualCoverPaths(entry, entry.path)
     if paths then
         return CoverFinder.plan(CoverFinder.listCandidates(paths, lead),
-            slots, BookInfoManager, menu.cover_specs)
+            slots, BookInfoManager, menu.cover_specs, known)
     end
-    return CoverFinder.planDir(menu, entry.path, slots, depth, BookInfoManager, lead)
+    return CoverFinder.planDir(menu, entry.path, slots, depth, BookInfoManager, lead, known)
 end
 
--- The static `.cover.*` image of a real folder or custom cover for virtual folder as { file, w, h }, or nil.
+-- Cards of a folder fan from its cover plan: the cached card of a book the
+-- plan knew as cached, else its cover to fit and cache under `cardKey(path)`.
+-- Nil when a known card is no longer cached.
+local function _fanCards(plan, cardKey)
+    local cards = {}
+    for _i, c in ipairs(plan.covers) do
+        local key = cardKey(c.path)
+        if c.known then
+            local image = FanCards.widget(key)
+            if not image then
+                for _j, card in ipairs(cards) do
+                    if card.image then card.image:free() end
+                end
+                return nil
+            end
+            cards[#cards + 1] = { image = image }
+        else
+            cards[#cards + 1] = { bb = c.data, w = c.w, h = c.h, shared = true, key = key }
+        end
+    end
+    return cards
+end
+
+-- The static `.cover.*` image of a real folder or custom cover for virtual
+-- folder as { file, cache }, or nil; `cache` false when the image must skip
+-- KOReader's image cache.
 local function _folderCustomCover(dir_path, entry)
     local cover_file = nil
     if _isRealFolder(entry) then
@@ -461,7 +566,7 @@ local function _folderCustomCover(dir_path, entry)
         cover_file = CoverFinder.findCustomCover(dir_path, entry)
     end
     if not cover_file then return nil end
-    return { file = cover_file }
+    return { file = cover_file, cache = CoverFinder.dotCoverCacheable(dir_path) }
 end
 local _dotCoverImage = _folderCustomCover
 
@@ -477,7 +582,8 @@ local function _dotCoverInfo(dir_path, entry)
     end
     if not cover_file then return nil end
     local ok, img = pcall(function()
-        local iw = ImageWidget:new{ file = cover_file, scale_factor = 1 }
+        local iw = ImageWidget:new{ file = cover_file, scale_factor = 1,
+            file_do_cache = CoverFinder.dotCoverCacheable(dir_path) }
         iw:_render()
         local bb = iw._bb and iw._bb:copy()
         local ow = iw:getOriginalWidth()
@@ -505,7 +611,7 @@ local function _resolveStyle(menu, dir_path, entry)
         book_count = #paths
     else
         book_count = CoverFinder.countBooks(
-            menu, dir_path, _coverDepth("quad"), _QUAD_SLOTS)
+            menu, dir_path, _coverDepth(dir_path), _QUAD_SLOTS)
     end
     return GroupCell.resolveStyle(style, book_count)
 end
@@ -551,11 +657,10 @@ end
 -- do the same thing via the shared sui_group_actions.lua dialog instead of
 -- a second copy of it.
 
--- Cover picker for real filesystem folders.
-local function _openFolderCoverPicker(dir_path, menu, BookInfoManager)
+-- Cover picker for real filesystem folders; a page of `parent` when given.
+local function _openFolderCoverPicker(dir_path, menu, BookInfoManager, parent)
     local books     = {}
-    local max_depth = M.getRecursiveCover() and 3 or 1
-    _collectBooks(menu, dir_path, 1, max_depth, books)
+    _collectBooks(menu, dir_path, 0, _coverDepth(dir_path), books)
 
     local items = {}
     for _, entry in ipairs(books) do
@@ -578,17 +683,103 @@ local function _openFolderCoverPicker(dir_path, menu, BookInfoManager)
         items         = items,
         menu          = menu,
         empty_message = _("No books found in this folder."),
+        parent        = parent,
     }
 end
 
--- Adds "Set folder cover" and "Create collection" buttons to the FM file dialog.
+-- What sets a real folder's cover: a book of the folder (not in quad grid
+-- cells, which show several books), an image file, and whether every
+-- subfolder level is searched. `show_page(spec)` shows it as a page of the
+-- open sheet and returns that sheet; without it the options get a sheet of
+-- their own.
+local function _showFolderCoverOptions(file, fc, BookInfoManager, show_page)
+    local ActionSheet      = require("engines/sui_action_sheet")
+    local FolderCoverImage = require("features/library/sui_folder_cover_image")
+    local sheet
+
+    local function changed()
+        M.invalidateCache()
+        CoverOverrides.invalidateGridItem(fc, file)
+    end
+
+    local function chooseImage()
+        sheet:close()
+        local AssetBrowser = require("engines/sui_asset_browser")
+        UIManager:show(AssetBrowser:new{
+            path       = file,
+            extensions = FolderCoverImage.EXTENSIONS,
+            title      = _("Choose cover image"),
+            onConfirm  = function(path)
+                if not FolderCoverImage.set(file, path) then
+                    require("infra/sui_core").Notify.toast(
+                        _("Could not copy the image to this folder."))
+                    return
+                end
+                CoverOverrides.clear(file)
+                changed()
+            end,
+        })
+    end
+
+    local function removeImage()
+        sheet:close()
+        require("features/dialogs/sui_dialogs").confirm{
+            text        = _("Remove this folder's cover image?"),
+            ok_text     = _("Remove"),
+            ok_callback = function()
+                FolderCoverImage.remove(file)
+                changed()
+            end,
+        }
+    end
+
+    local function sections()
+        local rows = {}
+        if not (_resolveStyle(fc, file) == "quad" and fc.display_mode_type ~= "list") then
+            rows[#rows + 1] = {
+                text      = _("Choose a book"),
+                chevron   = true,
+                keep_open = true,
+                callback  = function() _openFolderCoverPicker(file, fc, BookInfoManager, sheet) end,
+            }
+        end
+        rows[#rows + 1] = { text = _("Choose cover image…"), callback = chooseImage }
+        if CoverFinder.findDotCover(file) then
+            rows[#rows + 1] = { text = _("Remove cover image"), callback = removeImage }
+        end
+        local deep = M.getDeepSearch(file)
+        rows[#rows + 1] = {
+            text      = _("Search all subfolders"),
+            toggle    = deep,
+            keep_open = true,
+            callback  = function()
+                M.setDeepSearch(file, not deep)
+                changed()
+                sheet:update{ sections = sections() }
+            end,
+        }
+        return { ActionSheet.list(rows) }
+    end
+
+    local page = { title = _("Folder cover"), icon = "cover", sections = sections() }
+    sheet = show_page and show_page(page)
+    if not sheet then
+        if fc.file_dialog then UIManager:close(fc.file_dialog) end
+        page.name = "sui_win_folder_cover"
+        page.flow = true
+        sheet = ActionSheet.show(page)
+    end
+end
+
+-- Adds the folder cover and "Create collection" buttons to the FM file dialog.
 local function _installFileDialogButton(BookInfoManager)
     local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
     if not ok_fm or not FileManager then return end
 
-    -- "Set folder cover" — hidden in quad mode (auto-selected) and for files.
+    -- Real folders: "Folder cover", a page of cover options. Series groups and
+    -- virtual leaves: "Set folder cover", hidden in quad mode (auto-selected).
     FileManager:addFileDialogButtons("simpleui_fc_cover",
-        function(file, is_file, _book_props)
+        function(file, is_file, _book_props, _close, show_page)
             if is_file then return nil end
             if not M.isEnabled() then return nil end
 
@@ -604,6 +795,19 @@ local function _installFileDialogButton(BookInfoManager)
             local is_virtual_series = (item_entry and item_entry.is_series_group)
                                    or (SG and SG.hasGroup(file))
             local is_virtual_meta   = item_entry and item_entry.is_virtual_meta_leaf
+
+            if not (is_virtual_series or is_virtual_meta) then
+                if not fc then return nil end
+                return {{
+                    text      = _("Folder cover"),
+                    sui_icon  = "cover",
+                    chevron   = true,
+                    keep_open = true,
+                    callback  = function()
+                        _showFolderCoverOptions(file, fc, BookInfoManager, show_page)
+                    end,
+                }}
+            end
 
             local effective_style = _resolveStyle(fc, file, item_entry)
             local in_list_view    = fc and fc.display_mode_type == "list"
@@ -622,8 +826,6 @@ local function _installFileDialogButton(BookInfoManager)
                         if ok_lb and LibraryBrowse and LibraryBrowse.openVirtualCoverPicker then
                             LibraryBrowse.openVirtualCoverPicker(file, fc)
                         end
-                    else
-                        _openFolderCoverPicker(file, fc, BookInfoManager)
                     end
                 end,
             }}
@@ -698,12 +900,12 @@ end
 
 
 -- ---------------------------------------------------------------------------
--- 8. Series grouping — moved to features/sui_series_grouping.lua
+-- 8. Series grouping — features/library/sui_series_grouping.lua
 -- ---------------------------------------------------------------------------
--- The FileChooser monkeypatches (switchItemTable/onMenuSelect/onMenuHold/
--- onFolderUp/changeToPath/refreshPath/updateItems) that group series books
--- inline inside a real folder now live in their own module, installed and
--- uninstalled independently by main.lua alongside this one. resolveStyle()
+-- The FileChooser hooks (switchItemTable/onMenuSelect/onMenuHold/onFolderUp/
+-- changeToPath/refreshPath) that group series books inline inside a real
+-- folder live in their own module, installed and uninstalled by sui_library_patches
+-- alongside this one. resolveStyle()
 -- and the file-dialog button above reach it via the lazy _seriesGrouping()
 -- helper — see the comment on that function for why it must stay lazy.
 
@@ -851,6 +1053,8 @@ local function _installStripPatch(MosaicMenuItem, BookInfoManager, _STRIP_H,
                                    _show_title_strip, _show_author_strip)
     local ok_fm_strip, FileManager_strip = pcall(require, "apps/filemanager/filemanager")
     if not ok_fm_strip or not FileManager_strip then return end
+    local state = HookState.acquire(FileManager_strip, STRIP_STATE)
+    if not state then return end
 
     local _strip_orig_setupLayout = FileManager_strip.setupLayout
     local _strip_paintTo_patched  = false
@@ -859,7 +1063,7 @@ local function _installStripPatch(MosaicMenuItem, BookInfoManager, _STRIP_H,
         tmp_bb:blitFrom(w._simpleui_strip_bb, tx, ty, 0, 0, w.width, _module_strip_h)
     end
 
-    FileManager_strip.setupLayout = function(fm, ...)
+    HookState.add(state, FileManager_strip, "setupLayout", function(fm, ...)
         _strip_orig_setupLayout(fm, ...)
         if _strip_paintTo_patched or not fm.coverbrowser then return end
         _strip_paintTo_patched = true
@@ -894,7 +1098,7 @@ local function _installStripPatch(MosaicMenuItem, BookInfoManager, _STRIP_H,
 
         local orig_strip_paintTo = MosaicMenuItem.paintTo
 
-        function MosaicMenuItem:paintTo(bb, x, y)
+        HookState.add(state, MosaicMenuItem, "paintTo", function(self, bb, x, y)
             x = math.floor(x); y = math.floor(y)
             -- Temporarily shrink self.height so the badge paintTo chain computes
             -- the cover area as ending above the strip (keeps native progress bar
@@ -1025,9 +1229,13 @@ local function _installStripPatch(MosaicMenuItem, BookInfoManager, _STRIP_H,
                         x, y + self._simpleui_strip_top,
                         0, 0, self.width, _STRIP_H)
                 end
+                -- Refreshes of this item alone (a cover loaded in the
+                -- background) must also reach the strip, below self[1].
+                self.refresh_dimen = (self.refresh_dimen or self[1].dimen):combine(Geom:new{
+                    x = x, y = y + self._simpleui_strip_top, w = self.width, h = _STRIP_H })
             end
-        end -- MosaicMenuItem:paintTo (strip wrapper)
-    end -- FileManager_strip.setupLayout
+        end) -- MosaicMenuItem:paintTo (strip wrapper)
+    end) -- FileManager_strip.setupLayout
 end
 
 -- ── Native no-cover widget ───────────────────────────────────────────────
@@ -1058,7 +1266,7 @@ end
 -- The unwrapped native update: the upvalue lives on the original function,
 -- not on the folder-cover wrapper.
 local function _nativeUpdate(MosaicMenuItem)
-    return MosaicMenuItem._simpleui_fc_orig_update or MosaicMenuItem.update
+    return HookState.original(MosaicMenuItem, MOSAIC_STATE, "update") or MosaicMenuItem.update
 end
 
 function M.installPlaceholder()
@@ -1087,7 +1295,7 @@ end
 function M.install()
     local MosaicMenuItem, userpatch = _getMosaicMenuItemAndPatch()
     if not MosaicMenuItem then return end
-    if MosaicMenuItem._simpleui_fc_patched then return end
+    if rawget(MosaicMenuItem, MOSAIC_STATE) then return end
 
     local ok_bim, BookInfoManager = pcall(require, "bookinfomanager")
     if not ok_bim or not BookInfoManager then return end
@@ -1103,6 +1311,10 @@ function M.install()
 
     -- Captured before each render so StretchingImageWidget can enforce 2:3.
     local max_img_w, max_img_h
+
+    local state = HookState.acquire(MosaicMenuItem, MOSAIC_STATE)
+    local native = {}
+    for _, key in ipairs(MOSAIC_KEYS) do native[key] = rawget(MosaicMenuItem, key) end
 
     -- Replace the upvalue ImageWidget in MosaicMenuItem.update with a subclass
     -- that enforces 2:3 when cover_mode == "2_3".
@@ -1142,8 +1354,6 @@ function M.install()
 
     local orig_init    = MosaicMenuItem.init
     local orig_paintTo = MosaicMenuItem.paintTo
-    MosaicMenuItem._simpleui_fc_orig_init    = orig_init
-    MosaicMenuItem._simpleui_fc_orig_paintTo = orig_paintTo
 
     -- ── Title/Author strip height (fixed for this session; requires restart) ──
     local _show_title_strip  = M.getCaptionsShow()
@@ -1219,9 +1429,6 @@ function M.install()
             self.height = self.height + _STRIP_H
         end
     end
-
-    MosaicMenuItem._simpleui_fc_patched     = true
-    MosaicMenuItem._simpleui_fc_orig_update = MosaicMenuItem.update
 
     local original_update = MosaicMenuItem.update
 
@@ -1388,12 +1595,11 @@ function M.install()
         -- Defer the first folder-cover pass while any SimpleUI screen (the
         -- built-in Homescreen or a Custom Screen) is visible, so it paints
         -- first and the user sees no blank frames. Generic across both via
-        -- ScreenEngine.liveScreenIds() rather than the flat HS._instance
-        -- field, which is only ever populated for the built-in Homescreen —
-        -- a Custom Screen visible at this point would otherwise never
-        -- trigger the deferral, risking the same blank-frame flash.
+        -- ScreenEngine.visibleScreenIds(), so a Custom Screen visible at
+        -- this point also triggers the deferral, avoiding the same
+        -- blank-frame flash.
         local ScreenEngine = package.loaded["engines/sui_screen_engine"]
-        local any_live = ScreenEngine and #ScreenEngine.liveScreenIds() > 0
+        local any_live = ScreenEngine and #ScreenEngine.visibleScreenIds() > 0
         if any_live and not self.menu._fc_hs_deferred then
             self.menu._fc_hs_deferred = true
             local menu_ref = self.menu
@@ -1401,7 +1607,7 @@ function M.install()
             UIManager:nextTick(function()
                 menu_ref._fc_hs_deferred = false
                 local SE2 = package.loaded["engines/sui_screen_engine"]
-                if SE2 and #SE2.liveScreenIds() > 0 then return end
+                if SE2 and #SE2.visibleScreenIds() > 0 then return end
                 local fm = package.loaded["apps/filemanager/filemanager"]
                 if not fm or not fm.instance or fm.instance.tearing_down then return end
                 menu_ref:updateItems()
@@ -1432,12 +1638,12 @@ function M.install()
 
         self:_applyCoverPlan(
             _planFolderCover(self, BookInfoManager, quad and _QUAD_SLOTS or 1,
-                _coverDepth(folder_style), lead),
+                _coverDepth(dir_path), lead),
             quad, display)
     end -- MosaicMenuItem:update
 
     -- Builds and installs a single-image cover widget.
-    -- `img` = { file=path } or { data=blitbuffer, w=n, h=n }
+    -- `img` = { file=path, cache=bool } or { data=blitbuffer, w=n, h=n }
     function MosaicMenuItem:_setFolderCover(img, display, complete)
         -- `display` is optional; when omitted it is read from the settings so
         -- the rest of the pipeline never receives a nil table.
@@ -1445,7 +1651,10 @@ function M.install()
         local border, backing, max_img_w, max_img_h = CoverWidgets.computeCellGeometry(self, not CE.isShown("stack"))
 
         local img_options = {}
-        if img.file then img_options.file  = img.file end
+        if img.file then
+            img_options.file          = img.file
+            img_options.file_do_cache = img.cache ~= false
+        end
         if img.data then
             img_options.image             = img.data
             -- img.data is always BookInfoManager's own persistent cover_bb
@@ -1477,8 +1686,8 @@ function M.install()
     -- Paints the covers a plan has ready and keeps the cell waiting for the
     -- rest: an incomplete cover is repainted, and refreshed on screen, as more
     -- of its books are extracted. A folder whose books have no cover art
-    -- (none, or ignored) gets the placeholder with its name; a bookless real
-    -- folder gets the "Empty folder" placeholder when that option is on.
+    -- (none, or ignored) gets the placeholder with its name; a bookless folder
+    -- gets the "Empty folder" placeholder when that option is on (_showsEmpty).
     function MosaicMenuItem:_applyCoverPlan(plan, quad, display)
         local ready = #plan.covers
         if ready > 0 then
@@ -1502,7 +1711,7 @@ function M.install()
             self._fc_painted = ready
         elseif plan.complete and plan.seen > 0 then
             self:_setPlaceholderCover(display, ((self.text or ""):gsub("/$", "")))
-        elseif plan.complete and M.getSubfolderCover() and _isRealFolder(self.entry) then
+        elseif plan.complete and _showsEmpty(self.entry, plan) then
             self:_setPlaceholderCover(display, _("Empty folder"))
         end
         if not plan.complete then
@@ -1527,7 +1736,6 @@ function M.install()
     end
 
     -- onFocus: apply the pre-computed underline color (no settings read in the hot path).
-    MosaicMenuItem._simpleui_fc_orig_onFocus = MosaicMenuItem.onFocus
     function MosaicMenuItem:onFocus()
         self._underline_container.color = self._fc_underline_color
             or (M.getHideUnderline() and SUIStyle.COLOR.surface or SUIStyle.COLOR.text_primary)
@@ -1792,13 +2000,12 @@ function M.install()
         local cover = self._cover_frame or (self[1] and self[1][1] and self[1][1][1])
         local dimen = cover and cover.dimen
         if dimen then
-            CoverWidgets.paintShadow(bb, dimen.x, dimen.y, dimen.w, dimen.h, inset)
+            CoverShadow.paintRect(bb, dimen.x, dimen.y, dimen.w, dimen.h, inset)
             paintDescriptionHint(self, bb, dimen)
         end
     end
 
     local orig_free = MosaicMenuItem.free
-    MosaicMenuItem._simpleui_fc_orig_free = orig_free
     function MosaicMenuItem:free()
         if self._fc_progress_bb and self._fc_progress_bb.text_widget then
             self._fc_progress_bb.text_widget:free()
@@ -1814,9 +2021,11 @@ function M.install()
         if orig_free then orig_free(self) end
     end
 
+    for _, key in ipairs(MOSAIC_KEYS) do
+        HookState.track(state, { { MosaicMenuItem, key, native[key] } })
+    end
+
     _installItemCache()
-    -- Series grouping is installed independently by main.lua now
-    -- (features/sui_series_grouping.lua's own install()/uninstall()).
     _installFileDialogButton(BookInfoManager)
 
     -- Strip paintTo patch — must be outermost so it wraps the badge paintTo.
@@ -1827,15 +2036,23 @@ function M.install()
 
     -- ── ListMenuItem patch — folder covers in list_image_meta view ────────────
     local ListMenuItem = _getListMenuItem()
-    if ListMenuItem and not ListMenuItem._simpleui_lm_patched then
-        ListMenuItem._simpleui_lm_patched     = true
-        ListMenuItem._simpleui_lm_orig_update = ListMenuItem.update
-        ListMenuItem._simpleui_lm_orig_paintTo = ListMenuItem.paintTo
+    local lm_state = ListMenuItem and HookState.acquire(ListMenuItem, LIST_STATE)
+    if lm_state then
+        local lm_native = {}
+        for _, key in ipairs(LIST_KEYS) do lm_native[key] = rawget(ListMenuItem, key) end
+        local orig_lm_paintTo = ListMenuItem.paintTo
+
+        -- Focus underline follows the library's "hide selection underline" option.
+        function ListMenuItem:onFocus()
+            self._underline_container.color = M.getHideUnderline()
+                and SUIStyle.COLOR.surface or SUIStyle.COLOR.text_primary
+            return true
+        end
 
         -- Finished books of the "fade" mode are lightened over their whole
         -- row content, below the separator lines.
         function ListMenuItem:paintTo(bb, x, y)
-            ListMenuItem._simpleui_lm_orig_paintTo(self, bb, x, y)
+            orig_lm_paintTo(self, bb, x, y)
             if self._fc_fade then
                 local line_h = self.underline_h or 1
                 bb:lightenRect(x, y + line_h, self.width, self.height - 2 * line_h, self._fc_fade)
@@ -1866,7 +2083,7 @@ function M.install()
             local fan = FolderFan.getMode() == "fan" and FolderFan.geometry(
                 self.width, self.height - 2 * (self.underline_h or 1), {
                     margin = Screen:scaleBySize(6),
-                    shadow = SUIStyle.coverShadowOffset(SUIStyle.SHADOW_LIBRARY),
+                    shadow = SUIStyle.coverShadowOffset(SUIStyle.SHADOW_LIBRARY_LIST),
                     border = SUIStyle.BADGE_BORDER_SZ,
                     min_h  = Screen:scaleBySize(40),
                     uniform = M.getCoverMode() == "2_3",
@@ -1878,8 +2095,17 @@ function M.install()
             end
 
             if fan then
-                local plan = _planFolderCover(self, BookInfoManager,
-                    dot and FolderFan.MAX - 1 or FolderFan.MAX, _coverDepth("quad"), lead)
+                local slots = dot and FolderFan.MAX - 1 or FolderFan.MAX
+                local box_w, box_h = FolderFan.coverBox(fan)
+                FanCards.sync()
+                local function cardKey(path) return FanCards.key(path, box_w, box_h, fan.uniform) end
+                local plan = _planFolderCover(self, BookInfoManager, slots, _coverDepth(dir_path), lead,
+                    function(path) return FanCards.has(cardKey(path)) end)
+                local book_cards = plan.complete and _fanCards(plan, cardKey)
+                if plan.complete and not book_cards then
+                    plan = _planFolderCover(self, BookInfoManager, slots, _coverDepth(dir_path), lead)
+                    book_cards = plan.complete and _fanCards(plan, cardKey)
+                end
                 if not plan.complete then
                     if dot then dot.cover_bb:free() end
                     _awaitCovers(self, BookInfoManager, plan.requests)
@@ -1889,12 +2115,10 @@ function M.install()
                 if dot then
                     cards[1] = { bb = dot.cover_bb, w = dot.cover_w, h = dot.cover_h }
                 end
-                for _i, c in ipairs(plan.covers) do
-                    cards[#cards + 1] = { bb = c.data, w = c.w, h = c.h, shared = true }
-                end
+                for _i, card in ipairs(book_cards) do cards[#cards + 1] = card end
                 if #cards == 0 then
                     local name = (self.text or ""):gsub("/$", "")
-                    local empty = plan.seen == 0 and M.getSubfolderCover() and _isRealFolder(entry)
+                    local empty = _showsEmpty(entry, plan)
                     cards[1] = { title = empty and _("Empty folder") or name }
                 end
                 self:_setListFolderFan(cards, fan)
@@ -1902,7 +2126,7 @@ function M.install()
             end
 
             local plan = _planFolderCover(
-                self, BookInfoManager, 1, _coverDepth("single"), lead)
+                self, BookInfoManager, 1, _coverDepth(dir_path), lead)
             local cover = plan.covers[1]
             if cover then
                 self:_setListFolderCover({
@@ -1913,7 +2137,7 @@ function M.install()
             elseif _isFolderRow(entry) then
                 -- Same placeholder as the mosaic: the folder's name, or "Empty folder".
                 local name = (self.text or ""):gsub("/$", "")
-                local empty = plan.seen == 0 and M.getSubfolderCover() and _isRealFolder(entry)
+                local empty = _showsEmpty(entry, plan)
                 self:_setListFolderCover(nil, empty and _("Empty folder") or name)
             end
         end -- updateFolderCover
@@ -1951,12 +2175,17 @@ function M.install()
         -- buffer that belongs to BookInfoManager and must outlive the widget.
         -- Without a cover the generated one shows `title` and `authors`.
         -- `on_hold` draws the pause badge in the middle of the cover.
--- Returns the slot widget (nil without a cover or a title) and its width.
-        local function _listCoverSlot(bookinfo, dimen, shared, title, authors, on_hold)
+        -- `stack` draws the folder stack behind the cover; without it the
+        -- cover casts the list view shadow. The cover shrinks to leave room for
+        -- either inside the slot.
+        -- Returns the slot widget (nil without a cover or a title) and its width.
+        local function _listCoverSlot(bookinfo, dimen, shared, title, authors, on_hold, stack)
             local border_size = SUIStyle.BADGE_BORDER_SZ
             local box_h  = dimen.h - 2 * Screen:scaleBySize(6)
             local slot_w = math.floor(box_h / 1.5)
-            local max_w, max_h = slot_w - 2 * border_size, box_h - 2 * border_size
+            local backing = CoverWidgets.backingInset(SUIStyle.SHADOW_LIBRARY_LIST, not stack)
+            local max_w = slot_w - backing.left - backing.right - 2 * border_size
+            local max_h = box_h - backing.bottom - 2 * border_size
             local inner, inner_w, inner_h
             if bookinfo and bookinfo.cover_bb then
                 -- A buffer shared with the file browser must not be freed with
@@ -1972,38 +2201,50 @@ function M.install()
             else
                 return nil, slot_w
             end
+            local cover_w, cover_h = inner_w + 2 * border_size, inner_h + 2 * border_size
             local cover = FrameContainer:new{
-                width      = inner_w + 2 * border_size,
-                height     = inner_h + 2 * border_size,
+                width      = cover_w,
+                height     = cover_h,
                 margin     = 0,
                 padding    = 0,
                 bordersize = border_size,
                 inner,
             }
             if on_hold then
-                local cover_w, cover_h = inner_w + 2 * border_size, inner_h + 2 * border_size
                 local badge = CoverWidgets.buildPauseBadge(
                     math.floor(cover_w * 0.4 * CE.getSizePct() / 100), CE.getColor("onhold"))
                 local bsize = badge:getSize()
                 badge.overlap_offset = { math.floor((cover_w - bsize.w) / 2), math.floor((cover_h - bsize.h) / 2) }
                 cover = OverlapGroup:new{ dimen = Geom:new{ w = cover_w, h = cover_h }, cover, badge }
             end
+            local behind = CoverWidgets.buildBacking(cover_w, cover_h, backing)
+            if behind then
+                cover.overlap_offset = { backing.left, 0 }
+                cover = OverlapGroup:new{
+                    dimen = Geom:new{
+                        w = cover_w + backing.left + backing.right,
+                        h = cover_h + backing.bottom,
+                    },
+                    behind, cover,
+                }
+            end
             return LeftContainer:new{ dimen = Geom:new{ w = slot_w, h = dimen.h }, cover }, slot_w
         end
 
-        -- Redraws a known book's row in the list style of the folder rows. The
-        -- native row stays for books still loading, deleted files, rows showing
-        -- the file name and books whose metadata is ignored.
+        -- Redraws a known book's row in the list style of the folder rows. Rows
+        -- showing the file name and books whose metadata is ignored show the
+        -- file name as the title. The native row stays for books still loading,
+        -- deleted files and unsupported files.
         function ListMenuItem:_setListBookRow()
             self._fc_fade = nil
-            if self.is_directory or self.file_deleted or self.do_filename_only
+            if self.is_directory or self.file_deleted
                     or not (self.bookinfo_found and self.filepath and self.menu) then
                 return
             end
             local bookinfo = BookInfoManager:getBookInfo(self.filepath, self.do_cover_image)
             if not bookinfo then return end
             -- The cover buffer is a fresh copy; the widget that takes it frees it.
-            if bookinfo.ignore_meta or bookinfo.unsupported then
+            if bookinfo.unsupported then
                 if bookinfo.cover_bb then bookinfo.cover_bb:free() end
                 return
             end
@@ -2024,12 +2265,15 @@ function M.install()
             -- Virtual folders put a context text in `mandatory`; the file's own
             -- text is kept apart.
             local file_text = (self.entry and self.entry.file_mandatory) or self.mandatory
+            if M.getListFileSize() then file_text = M.listFileSizeText(self.entry, self.filepath) end
+            local name_title = (self.do_filename_only or bookinfo.ignore_meta) and _name or nil
+            local show_tags = not name_title and M.getListTags()
             local row = BookRows.build(self, dimen, {
                 bookinfo   = bookinfo,
                 book_info  = book_info,
                 cover_slot = self.do_cover_image and function(info, d)
-                    return _listCoverSlot(info, d, false, info.title or _name,
-                        BookRows.authorsLine(info.authors),
+                    return _listCoverSlot(info, d, false, name_title or info.title or _name,
+                        not name_title and BookRows.authorsLine(info.authors) or nil,
                         book_info.status == "abandoned" and CE.isShown("onhold"))
                 end or nil,
                 font_size  = function(nominal, max) return _lmFontSize(dimen.h, nominal, max) end,
@@ -2040,7 +2284,11 @@ function M.install()
                     hide_file_info = BookInfoManager:getSetting("hide_file_info"),
                     series_mode    = BookInfoManager:getSetting("series_mode"),
                     progress_bar   = M.getListProgressBar() and M.getListProgressStyle() or nil,
+                    tags           = show_tags,
                 },
+                filename   = name_title,
+                keywords   = show_tags and require("features/library/sui_metadata_source")
+                    .getBookKeywords(self.filepath, bookinfo.keywords) or nil,
                 fileinfo   = BookRows.fileInfoText(BD.wrap(filetype),
                     file_text and BD.wrap(file_text), book_info.has_annotations,
                     bookinfo._no_provider),
@@ -2065,7 +2313,8 @@ function M.install()
             local tab_cover = TabViews.isCoverRoot(path)
             local pad       = _LATERAL_PAD
 
-            local wleft, slot_w = _listCoverSlot(bookinfo, dimen, true, placeholder_title)
+            local wleft, slot_w = _listCoverSlot(bookinfo, dimen, true, placeholder_title,
+                nil, nil, CE.isShown("stack"))
 
             local wchev, chev_w = ListRows.glyphWidget(dimen, SUIStyle.icon("chevron"))
             local text_x = slot_w + pad
@@ -2113,6 +2362,10 @@ function M.install()
             row[3] = _trailingChevron(wchev, dimen)
             ListRows.setContent(self, row)
         end -- ListMenuItem:_setListFolderFan
+
+        for _, key in ipairs(LIST_KEYS) do
+            HookState.track(lm_state, { { ListMenuItem, key, lm_native[key] } })
+        end
     end -- ListMenuItem patch
 end -- M.install
 
@@ -2122,29 +2375,12 @@ end -- M.install
 
 function M.uninstall()
     local MosaicMenuItem = _getMosaicMenuItemAndPatch()
-    if not MosaicMenuItem then return end
-    if not MosaicMenuItem._simpleui_fc_patched then return end
+    if not (MosaicMenuItem and rawget(MosaicMenuItem, MOSAIC_STATE)) then return end
 
-    if MosaicMenuItem._simpleui_fc_orig_update    then
-        MosaicMenuItem.update    = MosaicMenuItem._simpleui_fc_orig_update
-        MosaicMenuItem._simpleui_fc_orig_update    = nil
-    end
-    if MosaicMenuItem._simpleui_fc_orig_paintTo   then
-        MosaicMenuItem.paintTo   = MosaicMenuItem._simpleui_fc_orig_paintTo
-        MosaicMenuItem._simpleui_fc_orig_paintTo   = nil
-    end
-    if MosaicMenuItem._simpleui_fc_orig_free      then
-        MosaicMenuItem.free      = MosaicMenuItem._simpleui_fc_orig_free
-        MosaicMenuItem._simpleui_fc_orig_free      = nil
-    end
-    if MosaicMenuItem._simpleui_fc_orig_onFocus   then
-        MosaicMenuItem.onFocus   = MosaicMenuItem._simpleui_fc_orig_onFocus
-        MosaicMenuItem._simpleui_fc_orig_onFocus   = nil
-    end
-    if MosaicMenuItem._simpleui_fc_orig_init ~= nil then
-        MosaicMenuItem.init      = MosaicMenuItem._simpleui_fc_orig_init
-        MosaicMenuItem._simpleui_fc_orig_init      = nil
-    end
+    -- The strip wraps the mosaic item's paintTo, so it is released first.
+    local FileManager = package.loaded["apps/filemanager/filemanager"]
+    if FileManager then HookState.release(FileManager, STRIP_STATE) end
+    HookState.release(MosaicMenuItem, MOSAIC_STATE)
     if MosaicMenuItem._simpleui_fc_iw_n and MosaicMenuItem._simpleui_fc_orig_iw then
         debug.setupvalue(MosaicMenuItem.update, MosaicMenuItem._simpleui_fc_iw_n,
             MosaicMenuItem._simpleui_fc_orig_iw)
@@ -2152,35 +2388,19 @@ function M.uninstall()
         MosaicMenuItem._simpleui_fc_orig_iw      = nil
         MosaicMenuItem._simpleui_fc_stretched_iw = nil
     end
-    MosaicMenuItem._setFolderCover      = nil
-    MosaicMenuItem._simpleui_fc_patched = nil
     MosaicMenuItem._simpleui_strip_h    = nil
     _module_strip_h = 0
 
     _uninstallItemCache()
-    -- Series grouping is uninstalled independently by main.lua now.
     _uninstallFileDialogButton()
 
     CoverFinder.clearCache()
     CoverWidgets.clearLabelMetricsCache()
     RasterCache.clear()
+    FanCards.clear()
 
     local ListMenuItem = _getListMenuItem()
-    if ListMenuItem and ListMenuItem._simpleui_lm_patched then
-        if ListMenuItem._simpleui_lm_orig_update then
-            ListMenuItem.update = ListMenuItem._simpleui_lm_orig_update
-            ListMenuItem._simpleui_lm_orig_update = nil
-        end
-        if ListMenuItem._simpleui_lm_orig_paintTo then
-            ListMenuItem.paintTo = ListMenuItem._simpleui_lm_orig_paintTo
-            ListMenuItem._simpleui_lm_orig_paintTo = nil
-        end
-        ListMenuItem._setListFolderCover  = nil
-        ListMenuItem._setListFolderFan    = nil
-        ListMenuItem._setListFolderText   = nil
-        ListMenuItem._setListBookRow      = nil
-        ListMenuItem._simpleui_lm_patched = nil
-    end
+    if ListMenuItem then HookState.release(ListMenuItem, LIST_STATE) end
 end
 
 return M

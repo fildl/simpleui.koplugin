@@ -1,4 +1,3 @@
--- config.lua — Simple UI
 -- sui_config.lua — Simple UI
 -- Central configuration, state caching, and core helpers.
 
@@ -72,10 +71,11 @@ M.ICON = {
     collections    = "nerd:E257",  -- stacked layers   (SUIStyle.collections)
     history        = "nerd:E9D9",  -- clock with arrow (SUIStyle.history)
     recent         = "nerd:E385",  -- clock outline    (SUIStyle.clock)
-    random         = "nerd:EB30",  -- random
+    random         = "nerd:E8CD",  -- dice
     continue_      = "nerd:E28B",  -- open book        (SUIStyle.book_open)
     frontlight     = "nerd:ECA7",  -- sun              (SUIStyle.brightness)
-    night          = "nerd:23FE",  -- power sleep symbol
+    night          = "nerd:23FE",  -- crescent moon
+    day            = "nerd:E7DD",  -- outline sun (brightness-5)
     stats          = "nerd:E829",  -- chart-line
     power          = "nerd:EB24",  -- power symbol     (SUIStyle.power)
     plus_alt       = "nerd:E145",  -- add / plus       (SUIStyle.add)
@@ -89,7 +89,7 @@ M.ICON = {
     nav_prev       = "nerd:E840",  -- chevron left
     nav_next       = "nerd:E841",  -- chevron right
     ko_home        = "nerd:ED9F",  -- house outline
-    ko_star        = "nerd:E838",  -- star outline
+    ko_star        = "nerd:EBD1",  -- star outline
     ko_wifi        = "nerd:ECA8",  -- wifi             (SUIStyle.wifi)
     ko_settings    = "nerd:F462",  -- settings
     ko_search      = "nerd:F422",  -- magnifier        (SUIStyle.search)
@@ -167,7 +167,7 @@ function M.nextCustomQAId()          return _QA_lazy().nextCustomQAId()         
 -- 3. Topbar & Tab Configurations
 -- ===========================================================================
 
-M.TOPBAR_ITEMS = { "clock", "wifi", "bluetooth", "brightness", "battery", "disk", "ram", "custom_text" }
+M.TOPBAR_ITEMS = { "clock", "wifi", "bluetooth", "brightness", "warmth", "battery", "disk", "ram", "custom_text" }
 
 -- TOPBAR_ITEMS filtered to what this device can actually display.
 function M.getAvailableTopbarItems()
@@ -185,6 +185,10 @@ function M.getAvailableTopbarItems()
             else
                 list[#list + 1] = k
             end
+        elseif k == "warmth" then
+            if require("device"):hasNaturalLight() then
+                list[#list + 1] = k
+            end
         else
             list[#list + 1] = k
         end
@@ -200,6 +204,7 @@ function M.TOPBAR_ITEM_LABEL(k)
             wifi        = _("WiFi"),
             bluetooth   = _("Bluetooth"),
             brightness  = _("Brightness"),
+            warmth      = _("Warmth"),
             battery     = _("Battery"),
             disk        = _("Disk Usage"),
             ram         = _("RAM Usage"),
@@ -386,14 +391,28 @@ end
 -- 4. Action Resolution & System State
 -- ===========================================================================
 
-M.wifi_optimistic    = nil
-M.wifi_broadcast_self = nil
-
 function M.getWifiHideWhenOff()
     return SUISettings:isTrue("simpleui_topbar_wifi_hide_when_off")
 end
 function M.setWifiHideWhenOff(v)
     SUISettings:set("simpleui_topbar_wifi_hide_when_off", v)
+end
+
+-- Status bar battery: "glyph" (symbol font), "fill" (drawn, charge as a
+-- fill) or "number" (drawn, charge number inside).
+M.TOPBAR_BATTERY_STYLES = { "glyph", "fill", "number" }
+function M.getTopbarBatteryStyle()
+    return M.readChoice("simpleui_topbar_battery_style", M.TOPBAR_BATTERY_STYLES, "fill")
+end
+function M.setTopbarBatteryStyle(v)
+    SUISettings:set("simpleui_topbar_battery_style", v)
+end
+-- Charge percentage next to the battery (not used by the "number" style).
+function M.getTopbarBatteryPercent()
+    return SUISettings:isTrue("simpleui_topbar_battery_percent")
+end
+function M.setTopbarBatteryPercent(v)
+    SUISettings:set("simpleui_topbar_battery_percent", v)
 end
 
 -- "Start with Home Screen" lives in KOReader's own "start_with" setting, so the
@@ -462,15 +481,6 @@ local function getNetworkMgr()
 end
 M.getNetworkMgr = getNetworkMgr
 
-local _has_wifi_toggle = nil
-local function deviceHasWifi()
-    if _has_wifi_toggle == nil then
-        local ok, v = pcall(function() return getDevice():hasWifiToggle() end)
-        _has_wifi_toggle = ok and v == true
-    end
-    return _has_wifi_toggle
-end
-
 -- True when this device maps a key to the KOReader "Home" key name.
 -- Used to show the "Home Button Opens Home Screen" option and to wire
 -- ReaderUI/FileManager onHome handlers. KOReader has no Device:hasHomeKey();
@@ -499,14 +509,7 @@ end
 -- which dims the (single) Wi-Fi icon rather than swapping to a distinct
 -- "off" asset.
 function M.wifiOn()
-    if M.wifi_optimistic ~= nil then
-        return M.wifi_optimistic == true
-    end
-    if not deviceHasWifi() then return false end
-    local NetworkMgr = getNetworkMgr()
-    if not NetworkMgr then return false end
-    local ok_state, wifi_on = pcall(function() return NetworkMgr:isWifiOn() end)
-    return ok_state and wifi_on == true
+    return require("infra/sui_wifi").isOn()
 end
 
 function M.getActionById(id)
@@ -515,7 +518,7 @@ function M.getActionById(id)
     local entry = QA.getEntry(id)
     if entry and not entry.id then
         -- entry.dim carries the resolved on/off state for actions with an
-        -- is_active hook (e.g. wifi_toggle, night_mode) — keep it so callers
+        -- is_active hook (e.g. wifi_toggle) — keep it so callers
         -- can dim the icon, same as every other QA
         -- consumer (see features/sui_quickactions.lua header comment).
         return { id = id, label = entry.label, icon = entry.icon, dim = entry.dim }
@@ -1282,7 +1285,7 @@ function M.resetAllScales(pfx, pfx_qa)
     SUISettings:del(NAVBAR_LABEL_SCALE_KEY)
     SUISettings:del(ICON_SCALE_KEY)
     SUISettings:del("simpleui_bar_rs_text_scale_pct")
-    local Registry = require("modules/moduleregistry")
+    local Registry = require("modules/sui_moduleregistry")
     for _, mod in ipairs(Registry.list()) do
         if mod.id then
             SUISettings:del((pfx or "simpleui_hs_") .. mod.id .. "_scale")
@@ -1924,7 +1927,7 @@ end
 -- "book_dialog" (default) opens a per-book action dialog
 -- (features/library/sui_book_hold_dialog.lua) when the hold lands on an
 -- actual book cover; holding on empty module space still falls back to the
--- settings screen (see sui_homescreen.lua's HoldMod/HoldModRelease, which
+-- settings screen (see engines/sui_screen_engine.lua's HoldMod/HoldModRelease, which
 -- only fires when the inner per-cell hold did not consume the gesture).
 -- "settings" keeps the older behaviour: hold anywhere on the module opens
 -- its settings screen instead.
@@ -2274,7 +2277,7 @@ function M.makeOrderedItems(opts)
         for _i, id in ipairs(order()) do
             local entry = { text = opts.label(id), orig_item = id }
             if anchors[id] then
-                entry.text       = entry.text:upper()
+                entry.text       = Text.upper(entry.text)
                 entry.is_divider = true
             elseif decorate then
                 entry = decorate(entry, id)
@@ -2452,14 +2455,8 @@ end
 
 -- "No cover" probe set — remembers which filepaths are known to have no
 -- extractable cover, so a repeated request for the same book doesn't hit
--- BookInfoManager again every time. This used to double up inside the old
--- exact-size cover cache (_bim_cover_cache, removed below alongside
--- M.getCoverBB — see the "Cover API" section further down for what
--- replaced it); now that table is gone this is genuinely all this table
--- ever holds, so it's bounded by ENTRY COUNT rather than the byte-budget
--- machinery that made sense when the table also held real cover bbs of
--- very different sizes. Entries here are just filepath strings — tiny and
--- roughly uniform — so a simple count cap is the right unit.
+-- BookInfoManager again every time. Entries are just filepath strings, tiny
+-- and roughly uniform, so the table is bounded by entry count.
 local _NO_COVER_MAX_ENTRIES = 2000
 local _no_cover = LRU.new{ max_entries = _NO_COVER_MAX_ENTRIES }   -- filepath -> true
 local _RenderImage = nil
@@ -2496,7 +2493,7 @@ end
 -- quadrant must fill its box with no letterbox gaps) and CoverDeck's
 -- near/far "peek" slots (deliberately narrower-than-3:2 slivers meant to
 -- look like the visible edge of a book partly hidden behind the centre
--- cover — see module_coverdeck.lua's side_w/h and far_w/h, which are NOT
+-- cover — see sui_module_coverdeck.lua's side_w/h and far_w/h, which are NOT
 -- 3:2). Both need an actual crop, not a resize, or the illusion each is
 -- built on breaks: a collage with letterboxed gaps, or a "peeking" cover
 -- that's visibly squashed into the sliver instead of just showing a
@@ -2612,7 +2609,7 @@ local function _scaleBBToSlot(bb, target_w, target_h, align)
     -- target_w×target_h pixels starting before the start of scaled_bb's
     -- memory — i.e. out-of-bounds reads of adjacent heap memory, which is
     -- exactly the "TV static" corruption this guards against. Only ever
-    -- shows up for small/odd target sizes (e.g. module_collections.lua's
+    -- shows up for small/odd target sizes (e.g. sui_module_collections.lua's
     -- Quad cover quadrants, ~55×80px) — round-number sizes used elsewhere
     -- never happened to hit this rounding edge case.
     local scaled_w = math_max(target_w, math_floor(src_w * scale_factor + 0.5))
@@ -2663,7 +2660,7 @@ end
 --       fill its box with no gaps) and CoverDeck's near/far "peek" slots
 --       (deliberately narrow, non-3:2 slivers meant to look like a book
 --       partly hidden behind the centre cover — see
---       module_coverdeck.lua's side_w/h and far_w/h). Reuses
+--       sui_module_coverdeck.lua's side_w/h and far_w/h). Reuses
 --       _getRefCoverBB/_scaleBBToSlot above unchanged: crops fresh from
 --       the shared, bounded, uncropped per-book reference on every call.
 --       Always returns exactly (w, h).
@@ -3136,14 +3133,12 @@ function M.getNavpagerState()
                 if prev2 ~= nil then return prev2, nxt2 end
             end
             -- Generic across any screen (built-in Homescreen or a Custom
-            -- Screen) via w._id/ScreenEngine.getInstance, rather than
-            -- comparing against the flat HS._instance field, which is only
-            -- ever populated for the built-in Homescreen — a Custom Screen
-            -- on top of the stack would otherwise always fall through to
-            -- "false, false" below, permanently disabling its navpager
-            -- arrows even when it has more than one page.
-            local HS = package.loaded["screens/sui_homescreen"]
-            if HS and w._id and HS.getInstance(w._id) == w then
+            -- Screen) via w._id/ScreenEngine.alive, so a Custom Screen
+            -- on top of the stack does not fall through to "false, false"
+            -- below, which would permanently disable its navpager arrows
+            -- even when it has more than one page.
+            local SE = package.loaded["engines/sui_screen_engine"]
+            if SE and w._id and SE.alive(w._id) == w then
                 local cur, total = w._current_page or 1, w._total_pages or 1
                 return cur > 1, cur < total
             end
@@ -3282,7 +3277,6 @@ function M.applyFirstRunDefaults()
     def(PFX .. "currently_show_book_days",     true)
     def(PFX .. "currently_show_book_time",     true)
     def(PFX .. "currently_show_book_remaining", true)
-    def(PFX .. "currently_show_series",         false)
     def(PFX .. "currently_show_description",   true)
     def(PFX .. "currently_bar_style",           "with_pct")
     def(PFX .. "currently_stats_style",         "compact")
@@ -3322,12 +3316,14 @@ function M.applyFirstRunDefaults()
     def("simpleui_style_folder_type",   "auto")
     def("simpleui_fc_cover_mode",       "2_3")
     def("simpleui_fc_subfolder_cover",  true)
+    def("simpleui_fc_recursive_cover",  true)
     def("simpleui_browsemeta_enabled",  true)
     def("simpleui_browsemeta_show_empty", false)
 
     -- Titlebar: search visible, browse visible left of menu
     def("simpleui_tb_item_fm_search", true)
     def("simpleui_tb_item_fm_browse", true)
+    def("simpleui_tb_search_action",  "file")
     if SUISettings:get("simpleui_tb_fm_cfg") == nil then
         SUISettings:set("simpleui_tb_fm_cfg", {
             side        = { fm_menu = "right", fm_back = "left", fm_search = "left", fm_browse = "right" },
@@ -3348,7 +3344,8 @@ function M.applyFirstRunDefaults()
     def("simpleui_qs_bar_slider_style",     "bar")
     def("simpleui_qs_bar_slots",            { "wifi_toggle", "bookmark_browser", "frontlight", "night_mode", "power", "sui_settings" })
 
-    SUISettings:flush()
+    -- Each write above flushes itself; this persists earlier no-flush writes.
+    SUISettings:flushPending()
 end
 
 -- Library defaults for a fresh install, applied once: mosaic with covers,
@@ -3380,14 +3377,6 @@ function M.applyFirstRunLibraryDefaults()
         end
         if fm.coverbrowser then fm.coverbrowser:setupFileManagerDisplayMode(MODE) end
     end)
-end
-
-function M.reset()
-    _tabs_cache, _navbar_mode_cache, M.wifi_optimistic = nil, nil, nil
-    M.cover_extraction_pending, M._cover_extract_queue, M._cover_extract_pending, M._cover_extract_specs = false, {}, {}, {}
-    _Device, _NetworkMgr, _has_wifi_toggle, _has_home_key, _topbar_item_labels, _SQ3, _lfs_mod, _BookInfoManager, _topbar_cfg_menu_cache, _ReadCollection = nil, nil, nil, nil, nil, nil, nil, nil, nil
-    _QA_lazy().clearQAKeyCache()
-    M.clearCoverCache()
 end
 
 return M

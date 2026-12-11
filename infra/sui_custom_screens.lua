@@ -61,7 +61,7 @@ local function _save(list)
     SUISettings:saveSetting(LIST_KEY, list)
 end
 
--- Same convention as Registry.createInstance (modules/moduleregistry.lua):
+-- Same convention as Registry.createInstance (modules/sui_moduleregistry.lua):
 -- a 6-hex-char suffix derived from the current time in milliseconds.
 local function _newId()
     return "cs_" .. string.format("%06x", math.floor(os.time() * 1000) % 0xFFFFFF)
@@ -96,7 +96,10 @@ function M.registerQuickAction(screen)
         is_in_place = false,
         execute     = function(_ctx)
             local ok, err = pcall(function()
-                require("engines/sui_screen_engine").showCustomScreen(screen.id)
+                local ScreenEngine = require("engines/sui_screen_engine")
+                -- Arriving through the action always starts at page 1.
+                ScreenEngine.setSavedPage(screen.id, 1)
+                ScreenEngine.showCustomScreen(screen.id)
             end)
             if not ok then
                 logger.warn("simpleui: open_custom_screen QA failed for "

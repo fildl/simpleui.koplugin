@@ -1,5 +1,6 @@
--- bottombar.lua — Simple UI
--- Bottom tab bar: dimensions, widget construction, touch zones, navigation, rebuild helpers.
+-- sui_bottombar.lua — Simple UI
+-- Bottom tab bar: dimensions, widget construction, touch zones, active-tab indicator, rebuild helpers.
+-- Action routing lives in infra/sui_router.lua.
 
 -- Widget classes — required lazily on first use so that require("screens/sui_bottombar")
 -- at plugin load time does not force all these modules off disk.
@@ -64,14 +65,13 @@ local function _QA()
 end
 
 -- Lazy reference to the shared quickactions render engine — builds tab-cell
--- icons/frames so this file no longer duplicates that construction. Loaded
--- on first use to avoid a circular require at startup.
+-- icons/frames. Loaded on first use to avoid a circular require at startup.
 local function _QARenderer()
     return package.loaded["engines/sui_quickactions_render"] or require("engines/sui_quickactions_render")
 end
 
 -- Lazy reference to sui_core — provides UI.wrapDimmable, used to render an
--- action's on/off state (e.g. wifi_toggle, night_mode) the same way every
+-- action's on/off state (e.g. wifi_toggle) the same way every
 -- other QA consumer does. Loaded on first use to avoid a circular require.
 local function _UI()
     return package.loaded["infra/sui_core"] or require("infra/sui_core")
@@ -81,46 +81,6 @@ end
 -- the Browse by Authors/Series feature may not be in use.
 local function _BM()
     return package.loaded["features/library/sui_library_browse"] or require("features/library/sui_library_browse")
-end
-
--- Action-only tabs: these fire a dialog/toggle without becoming the active tab.
--- Used by onTabTap (early-return guard), setActiveAndRefreshFM (write guard),
--- and navigate() (active_action write guard).
---
--- This used to be a hand-maintained static table here, separate from
--- QA.isInPlace() ("single authority replacing _isInPlaceAction in bottombar").
--- That duplication had already drifted: night_mode and stats_calendar are
--- valid tab-bar entries (see Config.ALL_ACTIONS) with is_in_place = true in
--- their QA descriptors, but were missing from the static table — so placing
--- either on the bottom bar let it "stick" as the active tab on tap, even
--- though tapping it never navigates anywhere. Custom QAs with a
--- dispatcher_action or plugin_key (not just qa_folder groups) had the same
--- problem. Delegating to QA.isInPlace() closes both gaps for free and
--- removes the second list to keep in sync.
-local function _isActionOnly(action_id)
-    return _QA().isInPlace(action_id)
-end
-
--- Returns the tab ID that should receive the active indicator when
--- action_id is a browse action (browse_authors/browse_series/browse_tags).
--- Priority: (1) the action's own tab if it is in the tab bar, (2) the
--- "home" (Library) tab if it is in the tab bar, (3) action_id as-is.
--- For non-browse actions returns action_id unchanged so all existing call
--- sites are unaffected. Browse-ness is read from QA.getBrowseMode() (backed
--- by the `browsemeta_mode` field already on the browse_* descriptors)
--- instead of a separate hardcoded id list.
-local function _resolveActiveTab(action_id, tabs)
-    if not _QA().getBrowseMode(action_id) then return action_id end
-    -- Prefer the action's own tab if the user has placed it on the bar.
-    for _, tid in ipairs(tabs) do
-        if tid == action_id then return action_id end
-    end
-    -- Fall back to the Library tab.
-    for _, tid in ipairs(tabs) do
-        if tid == "home" then return "home" end
-    end
-    -- No suitable tab found — return as-is (bar will show no indicator).
-    return action_id
 end
 
 local M = {}
@@ -370,8 +330,16 @@ function M.resizePaginationButtons(widget, icon_size)
         end
         local txt = widget.page_info_text
         if txt then
+            -- init() derives the text colour from `enabled`; the menu may have
+            -- disabled the button without dimming it, so the colour is kept.
+            local fgcolor = txt.label_widget and txt.label_widget.fgcolor
             txt.text_font_size = M.getPaginationFontSize()
             txt:init()
+            local label = txt.label_widget
+            if fgcolor and label then
+                label.fgcolor = fgcolor
+                if label.update then label:update() end
+            end
         end
     end)
     -- Apply any user-defined icon overrides for the pagination chevrons.
@@ -659,9 +627,17 @@ local function _buildFullWidthBar(hg_args, is_navpager, surface)
     return _applyNavbarFill(wrapper, surface)
 end
 
+-- State signature (label, icon, on/off) of the actions of `cells`.
+local function _cellsSignature(cells)
+    local ids = {}
+    for i, cell in ipairs(cells) do ids[i] = cell.id end
+    return _QA().stateSignature(ids)
+end
+
 -- Appends the cells of `tab_config` to `hg_args`. Cell i takes width slot
 -- `first_slot + i - 1`; a gap in the config leaves an empty slot. Returns the
--- cell records that setActiveTab uses to update the bar in place.
+-- cell records that setActiveTab uses to update the bar in place, with the
+-- state signature of their actions.
 local function _appendTabCells(hg_args, tab_config, count, active_action_id, widths, first_slot, mode)
     local cells = {}
     for pos = 1, count do
@@ -674,7 +650,8 @@ local function _appendTabCells(hg_args, tab_config, count, active_action_id, wid
             hg_args[#hg_args + 1] = HorizontalSpan():new{ width = width }
         end
     end
-    return { cells = cells, active = active_action_id, mode = mode, gen = _layout_gen }
+    return { cells = cells, active = active_action_id, mode = mode, gen = _layout_gen,
+             sig = _cellsSignature(cells) }
 end
 
 -- Assembles the final bar container for the current layout and surface.
@@ -768,6 +745,15 @@ function M.buildBarWidgetWithKeyFocus(active_action_id, tab_config, kbfocus_idx,
     return _buildBarContainer(hg_args, false)
 end
 
+-- Draws the keyboard focus ring on tab `idx` of the bar on `widget`, or
+-- removes it when `idx` is nil. Rebuilds of that bar keep the ring until it
+-- is removed.
+function M.setKeyFocus(widget, idx, active_action_id, tabs)
+    widget._navbar_kb_idx = idx
+    M.replaceBar(widget, M.buildBarWidgetWithKeyFocus(active_action_id, tabs, idx), tabs)
+    UIManager:setDirty(widget, "ui")
+end
+
 local function _showNavbarSettingsWindow(plugin)
     local SUIWindow = require("engines/sui_window")
 
@@ -828,7 +814,8 @@ end
 -- cell that loses it and the cell that gains it. Cells keep their size, so
 -- the row layout stays valid.
 -- Returns `applied` (false when the bar was built for another configuration
--- and must be rebuilt whole) and `changed` (whether the indicator moved).
+-- or the state of its actions changed, and must be rebuilt whole) and
+-- `changed` (whether the indicator moved).
 local function _swapActiveCells(bar, action_id, tabs)
     local state = bar._tab_state
     if not (state and state.gen == _layout_gen and state.mode == Config.getNavbarMode()
@@ -841,6 +828,7 @@ local function _swapActiveCells(bar, action_id, tabs)
         if cell.id == state.active then prev_cell = cell end
         if cell.id == action_id    then next_cell = cell end
     end
+    if state.sig ~= _cellsSignature(state.cells) then return false end
     if state.active == action_id then return true, false end
 
     local row = bar._tab_row
@@ -875,7 +863,7 @@ function M.setActiveTab(widget, action_id, tabs)
             return changed
         end
     end
-    M.replaceBar(widget, M.buildBarWidget(action_id, tabs), tabs)
+    M.replaceBar(widget, M.buildBarWidgetWithKeyFocus(action_id, tabs, widget._navbar_kb_idx), tabs)
     return true
 end
 
@@ -945,7 +933,7 @@ function M.registerTouchZones(plugin, fm_self)
         "num_tabs=", tostring(num_tabs))
 
     -- Unregister all possible zone ids from any previous registration.
-    if fm_self.unregisterTouchZones then
+    if fm_self.unRegisterTouchZones then
         local old_zones = {}
         for i = 1, Config.MAX_TABS do
             old_zones[#old_zones + 1] = { id = "navbar_pos_" .. i }
@@ -954,25 +942,23 @@ function M.registerTouchZones(plugin, fm_self)
                                "navbar_hold_start", "navbar_hold_settings" }) do
             old_zones[#old_zones + 1] = { id = id }
         end
-        fm_self:unregisterTouchZones(old_zones)
+        fm_self:unRegisterTouchZones(old_zones)
     end
 
     local zones = {}
-    -- fm_self is either the real FileManager instance (no _pfx — the literal
-    -- "simpleui_hs_" default covers it, same as before) or a ScreenWidget
-    -- instance (built-in Homescreen or a Custom Screen — see
-    -- engines/sui_screen_engine.lua), which always has its own self._pfx.
-    -- The footer_tap zone id registered by that engine is self._pfx ..
-    -- "footer_tap", so the override reference here must track the same
-    -- prefix or it silently stops matching for every screen but the
-    -- built-in Homescreen.
     local _OVERRIDES = {
         "tap_left_bottom_corner", "tap_right_bottom_corner",
         "TapBook", "TapColl", "TapQA", "TapGoal", "TapSelect", "TapStatCard",
-        -- Homescreen/Custom Screen footer zone covers the same strip;
-        -- navbar tabs must win.
-        (fm_self and fm_self._pfx or "simpleui_hs_") .. "footer_tap",
     }
+    -- On a ScreenWidget (built-in Homescreen or a Custom Screen, each with its
+    -- own _pfx), tabs also win over the screen's footer zone, which covers the
+    -- same strip.
+    local tab_overrides = _OVERRIDES
+    local pfx = fm_self and fm_self._pfx
+    if pfx then
+        tab_overrides = { pfx .. "footer_tap" }
+        for _, id in ipairs(_OVERRIDES) do tab_overrides[#tab_overrides + 1] = id end
+    end
 
     -- Helper: find and call a page-navigation method on the topmost pageable widget.
     local UI_mod = require("infra/sui_core")
@@ -1043,7 +1029,7 @@ function M.registerTouchZones(plugin, fm_self)
         zones[#zones + 1] = {
             id          = "navbar_pos_prev",
             ges         = "tap",
-            overrides   = _OVERRIDES,
+            overrides   = tab_overrides,
             screen_zone = {
                 ratio_x = side_m    / screen_w,
                 ratio_y = bar_y     / screen_h,
@@ -1068,7 +1054,7 @@ function M.registerTouchZones(plugin, fm_self)
             zones[#zones + 1] = {
                 id          = "navbar_pos_" .. i,
                 ges         = "tap",
-                overrides   = _OVERRIDES,
+                overrides   = tab_overrides,
                 screen_zone = {
                     ratio_x = x_start    / screen_w,
                     ratio_y = bar_y      / screen_h,
@@ -1083,7 +1069,7 @@ function M.registerTouchZones(plugin, fm_self)
                     logger.dbg("simpleui tz: navbar_pos_", pos, "fired action=", tostring(action_id),
                         "(tab_pos=", tab_pos, "rtl=", tostring(BD.mirroredUILayout()), ")")
                     if not action_id then return true end
-                    plugin:_onTabTap(action_id, fm_self)
+                    plugin:_activateAction(action_id, fm_self, { from_bar = true })
                     return true
                 end,
             }
@@ -1103,7 +1089,7 @@ function M.registerTouchZones(plugin, fm_self)
         zones[#zones + 1] = {
             id          = "navbar_pos_next",
             ges         = "tap",
-            overrides   = _OVERRIDES,
+            overrides   = tab_overrides,
             screen_zone = {
                 ratio_x = next_x              / screen_w,
                 ratio_y = bar_y               / screen_h,
@@ -1135,7 +1121,7 @@ function M.registerTouchZones(plugin, fm_self)
             zones[#zones + 1] = {
                 id          = "navbar_pos_" .. i,
                 ges         = "tap",
-                overrides   = _OVERRIDES,
+                overrides   = tab_overrides,
                 screen_zone = {
                     ratio_x = x_start    / screen_w,
                     ratio_y = bar_y      / screen_h,
@@ -1151,7 +1137,7 @@ function M.registerTouchZones(plugin, fm_self)
                     local tab_pos = BD.mirroredUILayout() and (cur_n - pos + 1) or pos
                     local action_id = tabs_snap[tab_pos]
                     if not action_id then return true end
-                    plugin:_onTabTap(action_id, fm_self)
+                    plugin:_activateAction(action_id, fm_self, { from_bar = true })
                     return true
                 end,
             }
@@ -1209,7 +1195,7 @@ function M.registerTouchZones(plugin, fm_self)
             if not SUISettings:nilOrTrue("simpleui_bar_settings_on_hold") then
                 return true
             end
-            _showNavbarSettingsWindow(plugin)
+            _showNavbarSettingsWindow(_UI().getLivePlugin(plugin))
             return true
         end,
     }
@@ -1226,83 +1212,32 @@ function M.registerTouchZones(plugin, fm_self)
         -- Pass a shallow copy so each widget holds an independent reference.
         -- Both tables point at the same zone-definition sub-tables (handlers,
         -- screen_zone), which is intentional — only the outer list is copied.
+        -- Tab zones get the file manager's own overrides, without the id of
+        -- the screen's footer zone.
         local zones_copy = {}
-        for i = 1, #zones do zones_copy[i] = zones[i] end
+        for i = 1, #zones do
+            local z = zones[i]
+            if z.overrides == tab_overrides and tab_overrides ~= _OVERRIDES then
+                local c = {}
+                for k, v in pairs(z) do c[k] = v end
+                c.overrides = _OVERRIDES
+                z = c
+            end
+            zones_copy[i] = z
+        end
         fm_inst:registerTouchZones(zones_copy)
     end
-end
-
--- ---------------------------------------------------------------------------
--- Tab tap handler
--- ---------------------------------------------------------------------------
-
-function M.onTabTap(plugin, action_id, fm_self)
-    -- Action-only tabs: fire their action without changing the active tab.
-    -- Delegated entirely to QA.execute — no action-specific knowledge needed here.
-    if _isActionOnly(action_id) then
-        local UIManager = require("ui/uimanager")
-        UIManager:scheduleIn(0, function()
-            _QA().execute(action_id, { plugin = plugin, fm = fm_self })
-        end)
-        return
-    end
-
-    -- Load tabs once — navigate reuses this table instead of reloading.
-    local tabs = Config.loadTabConfig()
-
-    -- Track whether this tab was already active before the tap.
-    local already_active = (plugin.active_action == action_id)
-
-    -- For browse actions (authors/series/tags), the indicator tab may differ
-    -- from the action_id itself (own tab if present, else Library).
-    local indicator_tab = _resolveActiveTab(action_id, tabs)
-    plugin.active_action = indicator_tab
-    -- Skip the eager indicator update when the homescreen is open: navigate()
-    -- closes the HS and updates the FM bar itself.
-    -- Also skip for "homescreen": UIManager.show calls setActiveAndRefreshFM
-    -- when the HS widget is shown, covering the bar update at that point.
-    -- Also skip when already_active: the indicator is already correct.
-    -- Also skip when fm_self is an injected widget (Collections, History, etc.):
-    -- navigate() closes it and then updates the real FM, so painting the bar
-    -- on the about-to-close widget is wasted work.
-    local hs_open = (function()
-        local HS = package.loaded["screens/sui_homescreen"]
-        return HS and HS._instance ~= nil
-    end)()
-    local injected_open = fm_self ~= plugin.ui and fm_self._navbar_injected
-    if fm_self._navbar_container and action_id ~= "homescreen" and not hs_open
-            and not already_active and not injected_open then
-        M.showActiveTab(fm_self, indicator_tab, tabs)
-    end
-    -- When the homescreen is open, update its bar immediately so the active
-    -- indicator reflects the new tab before navigate() closes the HS.
-    -- Without this, the indicator only updates after the HS closes (via the
-    -- FM replaceBar in navigate()), which means it never visually updates on
-    -- the HS bar — noticeable when navpager is disabled.
-    if hs_open and action_id ~= "homescreen" and not already_active then
-        local HS = package.loaded["screens/sui_homescreen"]
-        local hs_inst = HS and HS._instance
-        if hs_inst and hs_inst._navbar_container then
-            M.showActiveTab(hs_inst, indicator_tab, tabs)
-        end
-    end
-    pcall(function() plugin:_updateFMHomeIcon() end)
-    plugin:_navigate(action_id, fm_self, tabs, already_active)
 end
 
 -- ---------------------------------------------------------------------------
 -- Navigation
 -- ---------------------------------------------------------------------------
 
-local function showUnavailable(msg)
-    _UI().Notify.toast(msg)
-end
-
 local function setActiveAndRefreshFM(plugin, action_id, tabs)
     -- Never mark an action-only tab (bookmark_browser, wifi, etc.) as the
     -- active navigation tab — doing so would light up its indicator even
     -- though the user never "navigated" to it.
-    if not _isActionOnly(action_id) then
+    if not _QA().isInPlace(action_id) then
         plugin.active_action = action_id
     end
     local fm = plugin.ui
@@ -1313,229 +1248,6 @@ local function setActiveAndRefreshFM(plugin, action_id, tabs)
 end
 -- Exported so patches.lua can delegate to it instead of duplicating the body (#3).
 M.setActiveAndRefreshFM = setActiveAndRefreshFM
-
--- ---------------------------------------------------------------------------
--- _isInPlaceAction: fully delegated to QA.isInPlace — single authority.
--- ---------------------------------------------------------------------------
-local function _isInPlaceAction(action_id)
-    return _QA().isInPlace(action_id)
-end
-
--- ---------------------------------------------------------------------------
--- _executeInPlace: runs an in-place action while keeping the HS open.
--- The HS is temporarily moved to the bottom of the window stack so that
--- Dispatcher:sendEvent and broadcastEvent reach FM plugins correctly.
--- After execution the HS is restored to the top and repainted.
--- ---------------------------------------------------------------------------
-local function _executeInPlace(action_id, plugin, fm)
-    local HS      = package.loaded["screens/sui_homescreen"]
-    local hs_inst = HS and HS._instance
-    local UI_mod  = require("infra/sui_core")
-    local stack   = UI_mod.getWindowStack()
-    local hs_idx  = nil
-
-    -- Async in-place actions (bookmark_browser, power, random_document, and
-    -- QA groups) open widgets that outlive this function call. Skip the HS
-    -- sink/restore for those — their dialogs float on top of the HS
-    -- naturally. All other synchronous in-place actions (wifi, frontlight,
-    -- stats, dispatcher, plugin) need the sink so FM plugins receive events.
-    -- Fully delegated to QA.isAsyncInPlace — single authority, same pattern
-    -- as _isInPlaceAction above (no hand-maintained id list to drift here).
-    local needs_stack_sink = not _QA().isAsyncInPlace(action_id)
-
-    if needs_stack_sink and hs_inst then
-        for i, entry in ipairs(stack) do
-            if entry.widget == hs_inst then hs_idx = i; break end
-        end
-        if hs_idx and hs_idx > 1 then
-            -- The action may act on the file list.
-            require("infra/sui_patches").materializeLazyListing()
-            local entry = table.remove(stack, hs_idx)
-            table.insert(stack, 1, entry)
-        end
-    end
-
-    -- Fully delegated to QA.execute — no action-specific knowledge here.
-    _QA().execute(action_id, { plugin = plugin, fm = fm, show_unavailable = showUnavailable })
-
-    if needs_stack_sink and hs_inst and hs_idx and hs_idx > 1 then
-        for i, entry in ipairs(stack) do
-            if entry.widget == hs_inst then
-                local e = table.remove(stack, i)
-                table.insert(stack, hs_idx, e)
-                break
-            end
-        end
-    end
-    UIManager:setDirty(hs_inst or fm, "ui")
-end
-
-function M.navigate(plugin, action_id, fm_self, tabs, force)
-    -- Do not navigate or reopen screens while KOReader is quitting.
-    if UIManager._simpleui_exiting or UIManager._exit_code ~= nil then return end
-
-    -- When the HS tab is tapped from inside the reader, route through
-    -- closeReaderToHomescreen so onClose(false) suppresses the reader's
-    -- internal "full" refresh — same flash-free path as the gesture handler.
-    -- via_gesture=false: a tab tap is not a gesture, so "gesture_only" notice
-    -- mode must not fire for this path.
-    if action_id == "homescreen" then
-        local RUI = package.loaded["apps/reader/readerui"]
-        if RUI and RUI.instance then
-            local ok_p, Patches = pcall(require, "infra/sui_patches")
-            if ok_p and Patches then
-                Patches.closeReaderToHomescreen(plugin, false)
-                return
-            end
-        end
-    end
-
-    local fm = plugin.ui
-    -- "force" doubles as the already_active flag passed from onTabTap.
-    local already_active = force
-
-    -- tabs may not be loaded yet when navigate() is called directly (e.g.
-    -- from on_qa_tap in the homescreen). Load them now if needed so that
-    -- _resolveActiveTab has the real tab config to work with.
-    tabs = tabs or Config.loadTabConfig()
-
-    -- Resolve the indicator tab for browse actions (authors/series/tags):
-    -- use the action's own tab if it is on the bar, otherwise Library.
-    -- This must happen before the FM-fallback block so that the synced
-    -- live_plugin.active_action already carries the correct value.
-    local indicator_tab = _resolveActiveTab(action_id, tabs)
-    if not _isActionOnly(action_id) then
-        plugin.active_action = indicator_tab
-    end
-
-    -- When the FM has been torn down and recreated (e.g. after returning from
-    -- the reader), plugin.ui on the *old* plugin instance no longer has
-    -- _navbar_container. Fall back to the live FileManager instance so that
-    -- replaceBar and QA.execute operate on the real widget.
-    if not (fm and fm._navbar_container) then
-        local FM2 = package.loaded["apps/filemanager/filemanager"]
-        local live = FM2 and FM2.instance
-        if live and live._navbar_container then
-            fm = live
-            -- Also sync active_action to the live plugin so the indicator is
-            -- updated on the correct plugin instance.
-            local live_plugin = live._simpleui_plugin
-            if live_plugin and live_plugin ~= plugin then
-                live_plugin.active_action = plugin.active_action
-                plugin = live_plugin
-            end
-        end
-    end
-
-    -- Detect if a screen — the built-in Homescreen OR a Custom Screen — is
-    -- currently open (fm_self is the FM but that screen is on top — the tap
-    -- came through its injected bottombar). Generic via UI.getOpenScreen()
-    -- (infra/sui_core.lua — single authority also used by
-    -- _showBookmarkBrowserSourceDialog in sui_quickactions.lua) rather than
-    -- the old HS._instance-only check: a Custom Screen left open was never
-    -- matched here, so FM-opening actions (Library, Authors, Series, ...)
-    -- ran against the real FM underneath while the Custom Screen kept
-    -- covering it — the action fired but nothing visible ever happened.
-    local UI_core = require("infra/sui_core")
-    local open_id, hs_inst = UI_core.getOpenScreen()
-    local hs_open   = hs_inst ~= nil
-
-    logger.dbg("simpleui navigate: action=", action_id, "hs_open=", hs_open, "screen_id=", open_id)
-
-    -- In-place actions (toggle nightmode, frontlight, wifi, dispatcher, etc.)
-    -- must NOT close the open screen. Execute them directly and return.
-    if hs_open and _isInPlaceAction(action_id) then
-        _executeInPlace(action_id, plugin, fm)
-        return
-    end
-
-    if hs_open then
-        -- Close the open screen first — the FM is invisible underneath so
-        -- there is no benefit to navigating it before the close. Doing
-        -- navigation after avoids a redundant FM repaint while it is still
-        -- covered.
-        -- When the user taps the homescreen tab while already on the
-        -- built-in Homescreen (already_active), reset to page 1 NOW —
-        -- before close — so that onCloseWidget (which runs deferred)
-        -- preserves the correct value (1) via the
-        -- _navbar_closing_intentionally path, instead of overwriting it
-        -- with the stale current page afterwards. Only meaningful for the
-        -- built-in Homescreen — a Custom Screen has no "homescreen" tab.
-        if already_active and action_id == "homescreen" and open_id == "hs" then
-            hs_inst._current_page = 1
-        end
-        hs_inst._navbar_closing_intentionally = true
-        pcall(function() UIManager:close(hs_inst) end)
-        hs_inst._navbar_closing_intentionally = nil
-
-        -- Reader still under the homescreen: leave it before any FM action
-        -- so closing the screen does not simply reveal the open book.
-        local RUI = package.loaded["apps/reader/readerui"]
-        if RUI and RUI.instance and action_id ~= "homescreen" then
-            local ok_p, Patches = pcall(require, "infra/sui_patches")
-            if ok_p and Patches and Patches.closeReaderToLibrary then
-                Patches.closeReaderToLibrary(plugin)
-                if action_id == "home" then return end
-                UIManager:scheduleIn(0.05, function()
-                    local FM2 = package.loaded["apps/filemanager/filemanager"]
-                    local live_fm = FM2 and FM2.instance
-                    if not live_fm then return end
-                    local live_plugin = live_fm._simpleui_plugin or plugin
-                    live_plugin:_navigate(action_id, live_fm, tabs, false)
-                end)
-                return
-            end
-        end
-
-        -- Update the FM bar. indicator_tab was resolved at the top of navigate()
-        -- and already stored in plugin.active_action.
-        if fm._navbar_container then
-            M.showActiveTab(fm, indicator_tab, tabs)
-        end
-        -- For other actions, fall through with fm_self = fm.
-        fm_self = fm
-    end
-
-    -- Close any open sub-window before navigating (non-HS case).
-    if fm_self ~= fm then
-        fm_self._navbar_closing_intentionally = true
-        -- Tell the FM's onCloseAllMenus handler that this close is driven by a
-        -- tab-navigation: it must skip its own replaceBar/setDirty because
-        -- navigate() will rebuild the bar immediately afterwards.
-        -- Without this flag, onCloseAllMenus fires a redundant buildBarWidget +
-        -- setDirty, causing a double (sometimes triple) bar rebuild per tap.
-        fm._navbar_tab_nav_in_progress = true
-        -- Suppress the widget's close_callback for the duration of the
-        -- programmatic close. KOReader's booklist/coll_list menus carry a
-        -- close_callback that calls UIManager:close(self) again — executing it
-        -- here would cause a second close() on the same widget, producing
-        -- duplicate log entries and a redundant restore pass.
-        local saved_cb = fm_self.close_callback
-        fm_self.close_callback = nil
-        pcall(function()
-            if fm_self.onCloseAllMenus then fm_self:onCloseAllMenus()
-            elseif fm_self.onClose     then fm_self:onClose() end
-        end)
-        fm_self.close_callback = saved_cb
-        fm_self._navbar_closing_intentionally = nil
-        fm._navbar_tab_nav_in_progress = nil
-    end
-
-    if fm_self ~= fm and fm._navbar_container then
-        M.showActiveTab(fm, _resolveActiveTab(action_id, tabs), tabs)
-    end
-
-    -- Fully delegated to QA.execute.
-    -- ctx carries everything the descriptor closures need:
-    --   plugin, fm, show_unavailable, already_active.
-    -- The homescreen descriptor handles its own page-restore logic internally.
-    _QA().execute(action_id, {
-        plugin         = plugin,
-        fm             = fm,
-        show_unavailable = showUnavailable,
-        already_active = already_active,
-    })
-end
 
 -- ---------------------------------------------------------------------------
 -- Bar rebuild helpers
@@ -1560,12 +1272,14 @@ function M.rebuildAllNavbars(plugin)
     local function rebuildWidget(w)
         if not w or not w._navbar_container or seen[w] then return end
         seen[w] = true
-        M.replaceBar(w, M.buildBarWidget(plugin.active_action, tabs, num_tabs, mode), tabs)
+        M.replaceBar(w, M.buildBarWidgetWithKeyFocus(plugin.active_action, tabs, w._navbar_kb_idx, num_tabs, mode), tabs)
         if new_topbar then
             UI.replaceTopbar(w, new_topbar)
         end
         plugin:_registerTouchZones(w)
-        UIManager:setDirty(w, "ui")  -- single setDirty — container is a child of w
+        -- Single setDirty — container is a child of w. A parked widget is
+        -- covered and repaints in full when raised.
+        if not w._parked then UIManager:setDirty(w, "ui") end
     end
 
     rebuildWidget(plugin.ui)
@@ -1574,6 +1288,25 @@ function M.rebuildAllNavbars(plugin)
     for _i, entry in ipairs(stack) do
         local ok, err = pcall(rebuildWidget, entry.widget)
         if not ok then logger.warn("simpleui: rebuildWidget failed:", tostring(err)) end
+    end
+end
+
+-- Rebuilds the bars whose actions changed state (on/off, icon, label) since
+-- they were built, e.g. a server switched outside the plugin; the active tab
+-- stays. Bars whose actions did not change are left as they are.
+function M.refreshActionStates(plugin)
+    if plugin and plugin._simpleui_suspended then return end
+    local seen = {}
+    local function sync(w)
+        if not w or seen[w] or not w._navbar_container then return end
+        seen[w] = true
+        local state = w._navbar_bar and w._navbar_bar._tab_state
+        if state then M.showActiveTab(w, state.active, w._navbar_tabs) end
+    end
+    if plugin then sync(plugin.ui) end
+    for _i, entry in ipairs(require("infra/sui_core").getWindowStack()) do
+        local ok, err = pcall(sync, entry.widget)
+        if not ok then logger.warn("simpleui: refreshActionStates failed:", tostring(err)) end
     end
 end
 
@@ -1597,12 +1330,30 @@ function M.setTempTabActive(plugin, action_id, active, prev_action)
     updateWidget(plugin.ui)
     for _i, entry in ipairs(stack) do
         local ok, err = pcall(updateWidget, entry.widget)
-        if not ok then logger.warn("simpleui: setPowerTabActive updateWidget failed:", tostring(err)) end
+        if not ok then logger.warn("simpleui: setTempTabActive updateWidget failed:", tostring(err)) end
     end
 end
 
-function M.setPowerTabActive(plugin, active, prev_action)
-    M.setTempTabActive(plugin, "power", active, prev_action)
+-- Gives a menu the height `h` and lays its items out again. Menu sizes its
+-- content from inner_dimen, set once at init, and `frame` (its own outer
+-- frame) holds boxes copied from it: the content overlap and the footers.
+local function _resizeMenu(menu, frame, h)
+    local inner_dimen = menu.inner_dimen
+    if not (inner_dimen and menu.updateItems) then return end
+    local old_h = inner_dimen.h
+    local new_h = h - 2 * (menu.border_size or 0)
+    if new_h == old_h then return end
+    inner_dimen.h = new_h
+    local content = frame and frame[1]
+    if content and content.dimen and content.dimen.h == old_h then
+        -- OverlapGroup keeps its size synced with its dimen.
+        content.dimen.h = new_h
+        if content._size then content._size.h = new_h end
+        for _i, child in ipairs(content) do
+            if child.dimen and child.dimen.h == old_h then child.dimen.h = new_h end
+        end
+    end
+    menu:updateItems()
 end
 
 function M.rewrapAllWidgets(plugin)
@@ -1643,43 +1394,31 @@ function M.rewrapAllWidgets(plugin)
         -- Allow patches.lua injection hook to re-apply on the next show.
         inner._navbar_height_reduced = nil
 
-        -- 2. FileChooser inside the FM widget (plugin.ui / fm).
-        local fc = w.file_chooser
-        if fc then
-            fc.height = content_h
-            fc.y      = content_y
-            -- Trigger a full relayout so item rows are recalculated.
-            local ok_rc = pcall(function() fc:_recalculateDimen() end)
-            if not ok_rc then
-                -- Fallback: just update dimen directly.
-                if fc.dimen then fc.dimen.h = content_h; fc.dimen.y = content_y end
-            end
-        end
-
-        -- 3. Injected widgets (History, Collections, etc.) that set
-        --    .dimen on themselves and their first child.
+        -- 2. Injected widgets (History, Collections, etc.): the window box.
         if w._navbar_injected then
             w._navbar_height_reduced = nil
-            if w.dimen then w.dimen.h = content_h; w.dimen.y = content_y end
-            if w[1] and w[1].dimen then w[1].dimen.h = content_h; w[1].dimen.y = content_y end
-            -- Recalculate item layout if the widget supports it.
-            local ok_rc = pcall(function() w:_recalculateDimen() end)
-            if not ok_rc then
-                pcall(function()
-                    if w[1] then w[1]:_recalculateDimen() end
-                end)
-            end
+            UI.fitWindowDimen(w)
         end
 
-            local ok_p, Patches = pcall(require, "infra/sui_patches")
-            if ok_p and Patches and Patches.injectWallpaperIntoFullscreenWidget then
-                pcall(Patches.injectWallpaperIntoFullscreenWidget, w)
+            local ok_wp, WallpaperPatch = pcall(require, "features/sui_wallpaper_patch")
+            if ok_wp and WallpaperPatch then
+                pcall(WallpaperPatch.injectWallpaperIntoFullscreenWidget, w)
             end
 
         plugin:_registerTouchZones(w)
         -- Resize the pagination chevrons to match Simple UI settings.
         -- This is needed after rotation since onShow does not fire again.
         M.resizePaginationButtons(w.file_chooser or w, M.getPaginationIconSize())
+        -- 3. The FM's file chooser (painted inside the content area, so its
+        --    dimen is that area) or an injected menu is laid out again once
+        --    its footer has its new size.
+        local fc = w.file_chooser
+        if fc then
+            if fc.dimen then fc.dimen.h = content_h end
+            _resizeMenu(fc, fc[1], content_h)
+        elseif w._navbar_injected then
+            _resizeMenu(w, inner, content_h)
+        end
         UIManager:setDirty(w, "ui")  -- single setDirty — container is a child of w
     end
 
@@ -1706,8 +1445,8 @@ function M.restoreTabInFM(plugin, tabs, prev_action)
     -- Always load tabs fresh: the `tabs` argument was captured at widget-open time
     -- and may be stale if the user changed tab config while the widget was open.
     local t = Config.loadTabConfig()
-    local Patches = require("infra/sui_patches")
-    local restored = (fm.file_chooser and Patches._resolveTabForPath(fm.file_chooser.path, t))
+    local FMPatches = require("infra/patches/sui_filemanager_patches")
+    local restored = (fm.file_chooser and FMPatches._resolveTabForPath(fm.file_chooser.path, t))
                   or prev_action or (t[1])
     plugin.active_action = restored
     M.showActiveTab(fm, restored, t)
@@ -1721,7 +1460,7 @@ end
 -- the real bar is hidden/disabled) via a single gesture — same idea as the
 -- "Simple UI: Recent" gesture/window (QA.showRecentWindow), but for the tab
 -- row itself. Tapping a tab closes the floating window and replays the exact
--- same tap handling the real bar uses (plugin:_onTabTap → M.onTabTap), so
+-- same tap handling the real bar uses (plugin:_activateAction → Router.activate), so
 -- navigation/indicator/active-tab bookkeeping stays perfectly in sync with
 -- the real bar.
 
@@ -1736,13 +1475,13 @@ end
 -- Returns the topmost fullscreen widget that already has the bar injected on
 -- it (FileManager, Homescreen, or any injected screen — Collections, History,
 -- Custom Screens, …), or nil when none does. Delegates entirely to
--- Patches._getNavbarTarget (single source of truth for "which widget owns the
+-- Menus._getNavbarTarget (single source of truth for "which widget owns the
 -- navbar right now", also relied on by the navpager page-info patches) so
 -- this stays in sync with however that resolution logic evolves.
 function M.getInjectedBarWidget()
-    local ok_p, Patches = pcall(require, "infra/sui_patches")
-    if not (ok_p and Patches and Patches._getNavbarTarget) then return nil end
-    local target = Patches._getNavbarTarget(_liveFM())
+    local ok_m, Menus = pcall(require, "infra/patches/sui_menus_patches")
+    if not (ok_m and Menus) then return nil end
+    local target = Menus._getNavbarTarget(_liveFM())
     -- _navbar_bar_idx is only set when wrapWithNavbar actually built a bar
     -- (i.e. "simpleui_bar_enabled" is on) — a widget can carry a
     -- _navbar_container with no bar in it (bar disabled), which must NOT
@@ -1755,51 +1494,6 @@ end
 -- (so the floating reproduction would be entirely redundant on top of it).
 function M.isBarInjectedOnCurrentScreen()
     return M.getInjectedBarWidget() ~= nil
-end
-
--- Replays a floating-bar tab tap. Mirrors what registerTouchZones' real touch
--- zone handler does (plugin:_onTabTap → Bottombar.onTabTap), with one added
--- case that the real bar never has to deal with: this gesture can fire from
--- inside the Reader, where there is no FileManager instance at all (fm_self
--- would be nil, which onTabTap/navigate are not written to tolerate — they
--- index into it unconditionally). "homescreen" already resolves this itself
--- (Bottombar.navigate special-cases it via Patches.closeReaderToHomescreen
--- before touching fm_self), and in-place tabs (frontlight, wifi, power,
--- night mode, stats, settings, bookmark browser, recent, random document, an
--- in-place custom QA…) are fine to fire directly without leaving the book —
--- same as the Quick Settings Bar already does inside the Reader. Every other
--- (navigation) tab only makes sense in the FileManager, so for those we first
--- leave the Reader via the same Patches.closeReaderToLibrary the dedicated
--- "Simple UI: Go to Library" gesture uses, then replay the tap on the
--- freshly-opened FM.
-local function _dispatchFloatingBarTap(action_id, plugin, resolved_fm)
-    local RUI       = package.loaded["apps/reader/readerui"]
-    local in_reader = RUI and RUI.instance ~= nil
-
-    if in_reader and action_id ~= "homescreen" and not _QA().isInPlace(action_id) then
-        local ok_p, Patches = pcall(require, "infra/sui_patches")
-        if ok_p and Patches and Patches.closeReaderToLibrary then
-            Patches.closeReaderToLibrary(plugin)
-        end
-        if action_id == "home" then
-            -- closeReaderToLibrary() already lands on the library/home dir —
-            -- nothing further to replay.
-            return
-        end
-        -- closeReaderToLibrary() finishes its own FM setup (home dir,
-        -- navbar rebuild) on a scheduleIn(0) of its own; give it one extra
-        -- beat before replaying the tap so file_chooser reliably exists.
-        UIManager:scheduleIn(0.05, function()
-            local FM      = package.loaded["apps/filemanager/filemanager"]
-            local live_fm = FM and FM.instance
-            if not live_fm then return end
-            local live_plugin = live_fm._simpleui_plugin or plugin
-            live_plugin:_onTabTap(action_id, live_fm)
-        end)
-        return
-    end
-
-    plugin:_onTabTap(action_id, resolved_fm)
 end
 
 -- Builds the tab row shown inside the floating window: identical cells to
@@ -1836,7 +1530,9 @@ local function _buildFloatingBarRootScreen(ctx, plugin, resolved_fm)
                     -- close finishes before the target screen potentially
                     -- rebuilds/repaints underneath it.
                     UIManager:nextTick(function()
-                        _dispatchFloatingBarTap(action_id, plugin, resolved_fm)
+                        -- Same entry as the real bar: the router handles in-place
+                        -- actions and leaving the reader.
+                        plugin:_activateAction(action_id, resolved_fm, { from_bar = true })
                     end)
                 end,
             }, dimen)
@@ -1863,7 +1559,7 @@ function M.showFloatingBarWindow(fm)
 
     local SUIWindow = require("engines/sui_window")
     local plugin    = _QA().resolveSimpleUIPlugin(fm)
-    -- Must never be nil: onTabTap/navigate index into fm_self unconditionally
+    -- Must never be nil: Router.activate/navigate index into fm_self unconditionally
     -- (e.g. `fm_self ~= plugin.ui and fm_self._navbar_injected`) before ever
     -- reaching the "homescreen"/in-place branches that would otherwise make
     -- a nil fm_self harmless. Falling back to plugin.ui (the ReaderUI

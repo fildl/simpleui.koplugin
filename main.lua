@@ -12,64 +12,69 @@ local Dispatcher      = require("dispatcher")
 local I18n = require("infra/sui_i18n")
 local _    = I18n.translate
 
+-- Minimum KOReader release, as normalized by Version:getNormalizedVersion.
+local MIN_KOREADER_VERSION = 202603000000
+
+-- On an older KOReader the plugin loads as an inert stub that only says so:
+-- the rest of the plugin depends on APIs those releases lack. An unknown
+-- version (no git-rev) loads normally.
+do
+    local ok_v, Version = pcall(require, "version")
+    local current = ok_v and Version:getNormalizedCurrentVersion()
+    if current and current > 0 and current < MIN_KOREADER_VERSION then
+        logger.warn("simpleui: KOReader", Version:getCurrentRevision(),
+            "is older than the minimum supported release; plugin disabled")
+        local notified = false
+        local Stub = WidgetContainer:new{ name = "simpleui" }
+        -- Native widget: the plugin's own UI needs the missing APIs.
+        function Stub:init()
+            if notified then return end
+            notified = true
+            UIManager:nextTick(function()
+                local InfoMessage = require("ui/widget/infomessage")
+                UIManager:show(InfoMessage:new{
+                    text = _("Simple UI requires KOReader 2026.03 or newer. Please update KOReader to use it."),
+                })
+            end)
+        end
+        return Stub
+    end
+end
+
 local Config       = require("infra/sui_config")
 local UI           = require("infra/sui_core")
 local Bottombar    = require("screens/sui_bottombar")
+local Router       = require("infra/sui_router")
 local Topbar       = require("screens/sui_topbar")
 local QSBar        = require("screens/sui_quicksettings_bar")
 local Patches      = require("infra/sui_patches")
+local ReaderReturn = require("infra/patches/sui_reader_return_patches")
+local FMPatches    = require("infra/patches/sui_filemanager_patches")
+local CoverTransition = require("features/sui_cover_transition")
+local HookState    = require("infra/sui_hook_state")
 local WindowHooks  = require("infra/sui_window_hooks")
-local Memory       = require("infra/sui_memory")
 local Text         = require("infra/sui_text")
 local SUISettings  = require("infra/sui_store")
 
 -- Installer of the settings menu builders, loaded on first use by
--- _ensureMenus and dropped on teardown so a hot update loads the new one.
+-- _ensureMenus.
 local _menu_installer
+
+-- Hook state of the statistics sync patch on ReaderStatistics.
+local STATS_SYNC_STATE = "_simpleui_stats_sync"
 
 -- ---------------------------------------------------------------------------
 -- ReaderStatistics class-table accessor
 -- ---------------------------------------------------------------------------
--- KOReader loads plugins via dofile(), not require(), so the statistics plugin
--- is never registered in package.loaded under a predictable key. The path also
--- differs between platforms (Kobo: relative "plugins/…", Linux deb/Android:
--- absolute path under /usr/lib/koreader or the data dir). We try every known
--- strategy in order and cache the result so subsequent calls are free.
-local _rs_module_cache  -- nil = not yet resolved, false = not available
-
+-- The class table PluginLoader loaded and instantiates, so a patch on it
+-- reaches every live ReaderStatistics instance. nil when the statistics
+-- plugin is disabled or missing.
 local function _requireStatistics()
-    if _rs_module_cache ~= nil then return _rs_module_cache or nil end
-
-    -- 1. Check package.loaded for any key containing "statistics.koplugin".
-    --    On Kobo the key is "plugins/statistics.koplugin/main"; on other
-    --    platforms it may differ, so we scan all loaded modules.
-    for key, m in pairs(package.loaded) do
-        if type(key) == "string" and key:find("statistics.koplugin", 1, true) then
-            _rs_module_cache = m
-            return m
-        end
+    local ok, PluginLoader = pcall(require, "pluginloader")
+    if not (ok and PluginLoader) then return nil end
+    for _i, plugin in ipairs(PluginLoader.enabled_plugins or {}) do
+        if plugin.name == "statistics" then return plugin end
     end
-
-    -- 2. Scan package.path for a statistics.koplugin directory and dofile it,
-    --    exactly as PluginLoader does. This works on all platforms because
-    --    PluginLoader:loadPlugins() already added every plugin root to
-    --    package.path before SimpleUI:init() runs.
-    for path_entry in package.path:gmatch("[^;]+") do
-        -- path_entry looks like "/some/dir/statistics.koplugin/?.lua"
-        local plugin_root = path_entry:match("^(.*statistics%.koplugin)/")
-        if plugin_root then
-            local mainfile = plugin_root .. "/main.lua"
-            local ok, m = pcall(dofile, mainfile)
-            if ok and m then
-                _rs_module_cache = m
-                return m
-            end
-        end
-    end
-
-    -- Not available (statistics plugin disabled or not installed).
-    _rs_module_cache = false
-    return nil
 end
 
 local SimpleUIPlugin = WidgetContainer:new{
@@ -79,8 +84,6 @@ local SimpleUIPlugin = WidgetContainer:new{
     _rebuild_scheduled        = false,
     _topbar_timer             = nil,
     _power_dialog             = nil,
-
-    _orig_fc_init             = nil,
 
     _makeNavbarMenu           = nil,
     _makeTopbarMenu           = nil,
@@ -148,11 +151,11 @@ function SimpleUIPlugin:init()
         -- the dir was wiped) the open will succeed but flush() will silently
         -- fail, discarding all writes for the session.
         --
-        -- We create all five user-data directories here unconditionally so
+        -- We create every user-data directory below unconditionally so
         -- that (a) SUISettings can write safely and (b) a fresh install never
         -- needs to wait until the migration block to have a usable directory
-        -- structure.  All five lfs.attributes calls are cheap (single stat
-        -- syscall each) and lfs.mkdir is only called when the directory is
+        -- structure.  Each lfs.attributes call is cheap (a single stat
+        -- syscall) and lfs.mkdir is only called when the directory is
         -- actually absent, so the common steady-state cost is negligible.
         do
             local ok_ds,  DataStorage = pcall(require, "datastorage")
@@ -180,13 +183,7 @@ function SimpleUIPlugin:init()
         local p_root = src:match("^@?(.+)/[^/]+$")
         if p_root then
             local ok, meta = pcall(dofile, p_root .. "/_meta.lua")
-            if ok and type(meta) == "table" and meta.name == "simpleui" then
-                current_version = meta.version
-            end
-        end
-        if not current_version then
-            local meta_ok, meta = pcall(require, "_meta")
-            if meta_ok and type(meta) == "table" and meta.name == "simpleui" then
+            if ok and type(meta) == "table" then
                 current_version = meta.version
             end
         end
@@ -212,7 +209,7 @@ function SimpleUIPlugin:init()
 
         -- One-time migrations: the module is loaded only while a flag is missing.
         if not G_reader_settings:isTrue("simpleui_userdata_migrated_v1")
-                or not SUISettings:isTrue("simpleui_settings_migrated_v14") then
+                or not SUISettings:isTrue("simpleui_settings_migrated_v15") then
             require("infra/sui_migrations").run()
         end
 
@@ -282,7 +279,7 @@ function SimpleUIPlugin:init()
         --
         -- The launch screen is written here, before Patches.installAll, so the
         -- setupLayout patch sees it and sets _hs_autoopen_pending = true. The
-        -- normal onShow → ScreenEngine.show() → Onboarding.show() chain then
+        -- normal onShow → show() (screens/sui_homescreen.lua) → Onboarding.show() chain then
         -- handles everything.
         -- -------------------------------------------------------------------
         local _sui_first_run = not SUISettings:get("simpleui_onboarding_done")
@@ -291,10 +288,6 @@ function SimpleUIPlugin:init()
             Config.setBookCloseTarget(Config.BOOK_CLOSE_TARGET.HOMESCREEN)
             Config.applyFirstRunLibraryDefaults()
         end
-        logger.info("simpleui[diag]: init first_run=", _sui_first_run,
-            "onboarding_done=", SUISettings:get("simpleui_onboarding_done"),
-            "start_with=", G_reader_settings:readSetting("start_with"),
-            "has_document=", self.ui and self.ui.document ~= nil)
 
         if SUISettings:nilOrTrue("simpleui_enabled") then
             Patches.installAll(self)
@@ -307,7 +300,7 @@ function SimpleUIPlugin:init()
             UIManager:scheduleIn(0, function()
                 local ok_fm, FM = pcall(require, "apps/filemanager/filemanager")
                 if not (ok_fm and FM and FM.instance) then return end
-                local ok_tbr, TBR = pcall(require, "modules/module_tbr")
+                local ok_tbr, TBR = pcall(require, "modules/sui_module_tbr")
                 if not (ok_tbr and TBR) then return end
 
                 -- Shared button factory: generates the TBR button for a given file.
@@ -353,41 +346,8 @@ function SimpleUIPlugin:init()
                 -- and therefore can close `self.file_dialog` correctly, exactly
                 -- mirroring what close_dialog_callback does natively.
                 local ok_fs, FS = pcall(require, "apps/filemanager/filemanagerfilesearcher")
-                if ok_fs and FS and not FS._sui_onMenuHold_patched then
-                    FS._sui_onMenuHold_patched = true
-                    local orig_onMenuHold = FS.onMenuHold
-                    FS.onMenuHold = function(menu_self, item)
-                        -- Wrap every added row_func so it receives a close_cb
-                        -- that closes menu_self.file_dialog — same as the native
-                        -- close_dialog_callback defined inside orig_onMenuHold.
-                        local manager = menu_self._manager
-                        local orig_added = manager and manager.file_dialog_added_buttons
-                        local wrapped
-                        if orig_added then
-                            wrapped = { index = orig_added.index }
-                            for i, row_func in ipairs(orig_added) do
-                                wrapped[i] = function(file, is_file, book_props)
-                                    -- close_cb matches native close_dialog_callback:
-                                    -- UIManager:close(self.file_dialog) where self
-                                    -- is menu_self (the booklist_menu widget).
-                                    local close_cb = function()
-                                        UIManager:close(menu_self.file_dialog)
-                                    end
-                                    -- row_func signature: (file, is_file, book_props, close_cb)
-                                    -- _makeTBRRow uses the 4th arg as its close_refresh_fn.
-                                    return row_func(file, is_file, book_props, close_cb)
-                                end
-                            end
-                            manager.file_dialog_added_buttons = wrapped
-                        end
-                        local result = orig_onMenuHold(menu_self, item)
-                        -- Restore the original table so the next call gets
-                        -- unmodified row_funcs (not double-wrapped).
-                        if orig_added and manager then
-                            manager.file_dialog_added_buttons = orig_added
-                        end
-                        return result
-                    end
+                if ok_fs and FS then
+                    FMPatches.patchFileSearcherHold()
 
                     -- Register the TBR row_func on the FileSearcher class.
                     -- Note: row_func here accepts an optional 4th arg (close_cb)
@@ -529,7 +489,7 @@ function SimpleUIPlugin:init()
             -- scheduleIn(2) runs after the FileManager UI is fully painted
             -- and stable. Modules that are off stay unloaded.
             UIManager:scheduleIn(2, function()
-                local ok, reg = pcall(require, "modules/moduleregistry")
+                local ok, reg = pcall(require, "modules/sui_moduleregistry")
                 if not (ok and reg) then return end
                 pcall(function()
                     local SE = require("engines/sui_screen_engine")
@@ -550,17 +510,17 @@ function SimpleUIPlugin:init()
             -- See ScreenEngine.prepareForStatsSync.
             do
                 local RS = _requireStatistics()
-                if RS and RS.onSyncBookStats and not RS._sui_sync_patched then
+                local state = RS and RS.onSyncBookStats
+                    and HookState.acquire(RS, STATS_SYNC_STATE)
+                if state then
                     local orig_onSyncBookStats = RS.onSyncBookStats
-                    RS._sui_orig_onSyncBookStats = orig_onSyncBookStats
-                    RS._sui_sync_patched         = true
-                    RS.onSyncBookStats = function(self_rs, ...)
+                    HookState.add(state, RS, "onSyncBookStats", function(self_rs, ...)
                         local SE = package.loaded["engines/sui_screen_engine"]
                         if SE and SE.prepareForStatsSync then
                             SE.prepareForStatsSync()
                         end
                         return orig_onSyncBookStats(self_rs, ...)
-                    end
+                    end)
                 end
             end
         end
@@ -575,13 +535,13 @@ end
 -- Called when the user triggers the "Go to Homescreen" gesture.
 -- When inside the Reader: closes the reader and opens the Homescreen using
 -- the exact same path as the native "Start with Homescreen" setting
--- (sui_patches._hs_pending_after_reader), regardless of whether that
+-- (closeReaderToHomescreen in infra/patches/sui_reader_return_patches.lua), regardless of whether that
 -- setting is actually enabled.
 -- When outside the Reader: equivalent to tapping the Homescreen tab.
 function SimpleUIPlugin:onSimpleUIGoHomescreen()
     local RUI = package.loaded["apps/reader/readerui"]
     if RUI and RUI.instance then
-        Patches.closeReaderToHomescreen(self)
+        ReaderReturn.closeReaderToHomescreen(self)
         return true
     end
     local tabs = Config.loadTabConfig()
@@ -597,7 +557,7 @@ end
 function SimpleUIPlugin:onSimpleUIGoLibrary()
     local RUI = package.loaded["apps/reader/readerui"]
     if RUI and RUI.instance then
-        Patches.closeReaderToLibrary(self)
+        ReaderReturn.closeReaderToLibrary(self)
         return true
     end
     local tabs = Config.loadTabConfig()
@@ -606,19 +566,22 @@ function SimpleUIPlugin:onSimpleUIGoLibrary()
 end
 
 -- Called when the user triggers the "Toggle Homescreen / Library" gesture.
--- If the Homescreen is currently open: navigates to the library (home_dir).
--- If inside the Reader: closes the reader and opens the Homescreen (same
--- path as GoHomescreen above).
+-- Inside the Reader: closes the reader and opens the Homescreen (same path as
+-- GoHomescreen above).
+-- If the Homescreen is visible (or parked under a reader that is closing):
+-- navigates to the library (home_dir).
 -- Otherwise (library or any other view): opens the Homescreen.
 function SimpleUIPlugin:onSimpleUIToggleHomeLibrary()
-    local HS = package.loaded["screens/sui_homescreen"]
-    if HS and HS._instance then
-        self:_navigate("home", self.ui, Config.loadTabConfig(), false)
+    local RUI = package.loaded["apps/reader/readerui"]
+    local reader = RUI and RUI.instance
+    if reader and not reader.tearing_down then
+        ReaderReturn.closeReaderToHomescreen(self)
         return true
     end
-    local RUI = package.loaded["apps/reader/readerui"]
-    if RUI and RUI.instance then
-        Patches.closeReaderToHomescreen(self)
+    local SE = package.loaded["engines/sui_screen_engine"]
+    local parked = SE and SE.getParked("hs")
+    if SE and (SE.visible("hs") or (parked and parked._parked == "reader" and reader)) then
+        self:_navigate("home", self.ui, Config.loadTabConfig(), false)
         return true
     end
     self:_navigate("homescreen", self.ui, Config.loadTabConfig(), false)
@@ -670,7 +633,7 @@ end
 -- live screen), so every other entry in this loop is guaranteed to still
 -- be a real, non-parked, hidden-alive screen that needs closing exactly as
 -- before — most commonly a Custom Screen the user navigated away from
--- without explicitly closing it (see ScreenEngine.liveScreenIds()'s doc
+-- without explicitly closing it (see ScreenEngine.visibleScreenIds()'s doc
 -- comment in engines/sui_screen_engine.lua). Closing each one here frees
 -- its whole widget tree (module wrappers, wallpaper cache, quote widgets,
 -- clock refresh timer, sqlite handle) as soon as the reader opens, rather
@@ -685,34 +648,40 @@ end
 -- _navbar_closing_intentionally makes ScreenWidget:onCloseWidget take its
 -- "preserve lightweight state" branch (that screen's own _cached_books_state
 -- / _current_page / _cfg_cache — no bitmaps or widgets) for whichever id it
--- is closing, so a later ScreenEngine.show()/CustomScreens open rebuild is
+-- is closing, so a later open of the Homescreen or a Custom Screen rebuild is
 -- warm-seeded rather than fully cold. The cover bitmap cache
--- (sui_config.lua's _bim_cover_cache) is untouched by this close, since it
+-- (infra/sui_cover_cache.lua) is untouched by this close, since it
 -- lives independently of any screen widget instance.
 --
 -- ScreenWidget:onCloseWidget() (engines/sui_screen_engine.lua) already
--- clears the flat _instance field for whichever id it belongs to as part of
--- its own teardown, so there is no separate bookkeeping needed here beyond
--- calling UIManager:close() on each live, non-parked instance.
---
--- _raiseHSFromStack (the old, pre-2.5 warm-path stack-promotion helper in
--- sui_patches.lua) was removed for the reason above: this loop used to
--- close every live screen unconditionally, so every screen's _instance was
--- always nil by the time a raise could fire. _raiseParkedScreen (infra/
--- sui_patches.lua) is its successor, now that this loop leaves a parked
--- screen's _instance alone for it to find.
+-- drops its own visible-instance entry as part of its own teardown, so there
+-- is no separate bookkeeping needed here beyond
+-- calling UIManager:close() on each live, non-parked instance. The parked
+-- screen left alone here is the one _raiseParkedScreen
+-- (infra/patches/sui_reader_return_patches.lua) raises again.
 
 -- Mark exit early so HS reopen paths bail before _exit_code is set (that
 -- only happens once the window stack is empty). Force-close soft-parked
 -- screens so they cannot keep the stack non-empty and block quit.
+-- Exit itself closes only the host UI (the device listener runs before this
+-- handler), so the navbar-wrapped windows above it are closed here too.
 function SimpleUIPlugin:onExit()
     UIManager._simpleui_exiting = true
+    local overlays = {}
+    for _, entry in ipairs(UI.getWindowStack()) do
+        local w = entry.widget
+        if w and w ~= self.ui and w._navbar_injected then overlays[#overlays + 1] = w end
+    end
+    for _, w in ipairs(overlays) do
+        w._navbar_closing_intentionally = true
+        pcall(function() UIManager:close(w) end)
+    end
     local ScreenEngine = package.loaded["engines/sui_screen_engine"]
     if ScreenEngine then
-        for _, id in ipairs(ScreenEngine.liveScreenIds()) do
-            local inst = ScreenEngine.getInstance(id)
+        ScreenEngine.dropParked()
+        for _, id in ipairs(ScreenEngine.visibleScreenIds()) do
+            local inst = ScreenEngine.alive(id)
             if inst then
-                inst._parked = nil
                 inst._navbar_closing_intentionally = true
                 pcall(function() UIManager:close(inst) end)
             end
@@ -736,90 +705,20 @@ function SimpleUIPlugin:onCloseWidget()
     local ScreenEngine = package.loaded["engines/sui_screen_engine"]
     if not ScreenEngine then return end
     local exiting = UIManager._simpleui_exiting or UIManager._exit_code ~= nil
-    for _, id in ipairs(ScreenEngine.liveScreenIds()) do
-        local inst = ScreenEngine.getInstance(id)
-        if inst and (exiting or not inst._parked) then
-            inst._parked = nil
+    local parked = ScreenEngine.getParked("hs")
+    if parked and (exiting or parked._parked ~= "reader") then
+        -- A screen parked for a tab stays alive under the reader that is opening.
+        if exiting or not self.ui.tearing_down or not ScreenEngine.parkForReader(parked) then
+            ScreenEngine.dropParked()
+        end
+    end
+    for _, id in ipairs(ScreenEngine.visibleScreenIds()) do
+        local inst = ScreenEngine.alive(id)
+        if inst then
             inst._navbar_closing_intentionally = true
             UIManager:close(inst)
         end
     end
-end
-
--- Removes the file-dialog button `id` from the file manager and from the
--- file searcher's shared button table, keeping that table's index consistent.
-local function _removeFileDialogButton(id, FM, FS)
-    if FM and FM.instance and FM.instance.removeFileDialogButtons then
-        pcall(function() FM.instance:removeFileDialogButtons(id) end)
-    end
-    local buttons = FS and FS.file_dialog_added_buttons
-    local idx = buttons and buttons.index and buttons.index[id]
-    if not idx then return end
-    pcall(function()
-        table.remove(buttons, idx)
-        buttons.index[id] = nil
-        for other, i in pairs(buttons.index) do
-            if i > idx then buttons.index[other] = i - 1 end
-        end
-        if #buttons == 0 then FS.file_dialog_added_buttons = nil end
-    end)
-end
-
-function SimpleUIPlugin:onTeardown()
-    -- Flush the plugin settings store so any in-memory writes are persisted
-    -- before the plugin is unloaded or KOReader exits.
-    SUISettings:flush()
-    if self._topbar_timer then
-        UIManager:unschedule(self._topbar_timer)
-        self._topbar_timer = nil
-    end
-    Patches.teardownAll(self)
-    -- Hand the UI font slots back to the system font before the module cache
-    -- is cleared.
-    local style = package.loaded["features/sui_style"]
-    if style and style.restoreUIFont then pcall(style.restoreUIFont) end
-    pcall(function() QSBar.uninstall() end)
-    I18n.uninstall()
-    -- Give modules with internal caches and scheduled work a chance to
-    -- release them before their package.loaded entry is cleared, so the GC
-    -- can collect the old tables right away.
-    Memory.reset()
-    local FM = package.loaded["apps/filemanager/filemanager"]
-    local FS = package.loaded["apps/filemanager/filemanagerfilesearcher"]
-    -- Restore the FileSearcher's original onMenuHold if it was replaced. When
-    -- the original was captured in the patch's closure, only the flag is cleared.
-    if FS and FS._sui_onMenuHold_patched then
-        if FS._sui_orig_onMenuHold then
-            FS.onMenuHold = FS._sui_orig_onMenuHold
-            FS._sui_orig_onMenuHold = nil
-        end
-        FS._sui_onMenuHold_patched = nil
-    end
-    for _, button_id in ipairs({ "sui_tbr", "sui_browse_author", "sui_book_stats" }) do
-        _removeFileDialogButton(button_id, FM, FS)
-    end
-    -- Evict all plugin modules from the Lua module cache so that a hot update
-    -- (files replaced on disk without restarting KOReader) picks up new code
-    -- on the next plugin load, instead of reusing the old in-memory versions.
-    _menu_installer = nil
-    -- Restore ReaderStatistics:onSyncBookStats and clear any in-flight
-    -- stats-sync guard so a hot reload cannot leave openStatsDB blocked.
-    local RS = _requireStatistics()
-    if RS and RS._sui_sync_patched then
-        if RS._sui_orig_onSyncBookStats then
-            RS.onSyncBookStats = RS._sui_orig_onSyncBookStats
-            RS._sui_orig_onSyncBookStats = nil
-        end
-        RS._sui_sync_patched = nil
-    end
-    local ok_cfg, Cfg = pcall(require, "infra/sui_config")
-    if ok_cfg and Cfg and Cfg.endStatsSyncGuard then
-        Cfg.endStatsSyncGuard()
-    end
-    require("infra/sui_paths").unloadModules()
-    -- Reclaim the unloaded plugin's heap and native buffers before the reader
-    -- starts allocating.
-    collectgarbage("collect")
 end
 
 -- ---------------------------------------------------------------------------
@@ -839,18 +738,16 @@ function SimpleUIPlugin:onScreenResize()
         -- correctly because its layout is built entirely in init(), not via
         -- wrapWithNavbar — the same reason FM uses reinit() (= rotate()) instead
         -- of a simple rewrap.
-        local HS = package.loaded["screens/sui_homescreen"]
-        if HS and HS._instance then
-            local hs_inst = HS._instance
+        local SE = package.loaded["engines/sui_screen_engine"]
+        local hs_inst = SE and SE.visible("hs")
+        if hs_inst then
             hs_inst._navbar_closing_intentionally = true
             pcall(function() UIManager:close(hs_inst) end)
             hs_inst._navbar_closing_intentionally = nil
             local tabs = Config.loadTabConfig()
             Bottombar.setActiveAndRefreshFM(self, "homescreen", tabs)
-            HS.show(
-                function(aid) self:_navigate(aid, self.ui, Config.loadTabConfig(), false) end,
-                self._goalTapCallback
-            )
+            local HS = package.loaded["screens/sui_homescreen"]
+            HS.show(UI.makeQaTap(), UI.makeGoalTap())
             return
         end
 
@@ -859,41 +756,21 @@ function SimpleUIPlugin:onScreenResize()
     end)
 end
 function SimpleUIPlugin:onNetworkConnected()
-    if self._simpleui_suspended then return end
-    local RUI = package.loaded["apps/reader/readerui"]
-    -- If this event was fired by doWifiToggle itself, wifi_optimistic is already
-    -- set correctly and the bars are already rebuilt. Skip the reset so the
-    -- optimistic icon is preserved (on Kindle isWifiOn() may lag behind).
-    -- Still call _refreshCurrentView to rebuild homescreen QA icons.
-    if not Config.wifi_broadcast_self then
-        Config.wifi_optimistic = nil
-    end
-    if RUI and RUI.instance then
-        self:_rebuildAllNavbars()
-    else
-        local QA = package.loaded["features/sui_quickactions"] or require("features/sui_quickactions")
-        QA.refreshWifiIcon(self)
-    end
+    require("infra/sui_wifi").onNetworkEvent(self)
 end
 
 function SimpleUIPlugin:onNetworkDisconnected()
-    if self._simpleui_suspended then return end
-    local RUI = package.loaded["apps/reader/readerui"]
-    -- Same rationale as onNetworkConnected above.
-    if not Config.wifi_broadcast_self then
-        Config.wifi_optimistic = nil
-    end
-    if RUI and RUI.instance then
-        self:_rebuildAllNavbars()
-    else
-        local QA = package.loaded["features/sui_quickactions"] or require("features/sui_quickactions")
-        QA.refreshWifiIcon(self)
-    end
+    require("infra/sui_wifi").onNetworkEvent(self)
 end
 
 function SimpleUIPlugin:onSuspend()
     self._simpleui_suspended = true
     self._suspended_at = os.time()
+    self._resume_pending = nil
+    if self._stats_prewarm then
+        UIManager:unschedule(self._stats_prewarm)
+        self._stats_prewarm = nil
+    end
     -- Windows opened over a screen do not outlive the suspend.
     pcall(function() require("engines/sui_window").closeAll() end)
     -- Snapshot whether the reader was open at the moment of suspend.
@@ -907,13 +784,19 @@ function SimpleUIPlugin:onSuspend()
         self._topbar_timer = nil
     end
     -- Flush any settings written via SUISettings:setNoFlush() (currently:
-    -- module_books_shared.lua's stale-books cache, refreshed in-memory on
+    -- sui_module_books_shared.lua's stale-books cache, refreshed in-memory on
     -- every prefetchBooks() success but never fsync'd on that hot path —
     -- see the WRITE COST / FLUSH COST notes there). Device suspend is
     -- infrequent and off the reader-return critical path, so this is a
     -- safe, low-cost point to make those writes durable across a full
     -- KOReader process restart.
     pcall(function() SUISettings:flush() end)
+end
+
+-- KOReader asks every widget to save on exit, before suspend and for USB
+-- mass storage: writes left in memory by setNoFlush go to disk here.
+function SimpleUIPlugin:onFlushSettings()
+    SUISettings:flushPending()
 end
 
 function SimpleUIPlugin:onResume()
@@ -924,12 +807,6 @@ function SimpleUIPlugin:onResume()
         session.paused = (session.paused or 0) + math.max(0, os.time() - self._suspended_at)
     end
     self._suspended_at = nil
-    if SUISettings:nilOrTrue("simpleui_topbar_enabled") then
-        -- Small delay to let the wakeup transition finish before refreshing
-        -- the topbar. Avoids a race with ScreenWidget:onResume() and
-        -- prevents the timer firing while the device is still mid-wakeup.
-        Topbar.scheduleRefresh(self, 0.5)
-    end
     -- Use the snapshot captured in onSuspend rather than checking RUI.instance
     -- live. On some Kobo builds the autosuspend timer fires close to a reader
     -- teardown, leaving RUI.instance nil even though the user was reading —
@@ -937,19 +814,55 @@ function SimpleUIPlugin:onResume()
     local reader_active = self._simpleui_reader_was_active
     self._simpleui_reader_was_active = nil  -- consume; next suspend will repopulate
 
-    -- "Return to Home Screen on Wakeup": unlike "Start with Homescreen" (which
-    -- only ever fires when the reader was already closed), this setting must
-    -- also override a reader that WAS open at suspend time. Handle it first,
-    -- via the live RUI check (not the snapshot) so we don't try to close a
-    -- reader that already tore itself down during the races described above.
-    if SUISettings:nilOrTrue("simpleui_enabled")
-            and SUISettings:isTrue("simpleui_hs_return_on_wakeup") then
-        local RUI_live = package.loaded["apps/reader/readerui"]
-        if RUI_live and RUI_live.instance then
-            Patches.showHSAfterResume(self, true)
-            return
-        end
+    -- A screensaver kept on screen after wakeup still covers everything:
+    -- screens are restored once it closes. The reader closes beneath it, so
+    -- dismissing it reveals the Home Screen.
+    if UI.isScreensaverShown() then
+        self._resume_pending = { reader_active = reader_active }
+        self:_returnToHSOnWakeup()
+        return
     end
+    self:_resumeScreens(reader_active)
+end
+
+-- "Return to Home Screen on Wakeup": unlike "Start with Homescreen" (which
+-- only ever fires when the reader was already closed), this setting also
+-- overrides a reader that was open at suspend time. Uses the live RUI check
+-- (not the snapshot) so a reader that already tore itself down is not closed
+-- again. True when the reader is being closed.
+function SimpleUIPlugin:_returnToHSOnWakeup()
+    if not (SUISettings:nilOrTrue("simpleui_enabled")
+            and SUISettings:isTrue("simpleui_hs_return_on_wakeup")) then
+        return false
+    end
+    local RUI_live = package.loaded["apps/reader/readerui"]
+    if not (RUI_live and RUI_live.instance) then return false end
+    ReaderReturn.showHSAfterResume(self, true)
+    return true
+end
+
+-- Sent while the screensaver is still on the stack: restore the screens on
+-- the next tick, once it is gone.
+function SimpleUIPlugin:onOutOfScreenSaver()
+    local pending = self._resume_pending
+    if not pending then return end
+    self._resume_pending = nil
+    UIManager:nextTick(function() self:_resumeScreens(pending.reader_active) end)
+end
+
+-- Refreshes the bars and screens after wakeup, once nothing covers them.
+function SimpleUIPlugin:_resumeScreens(reader_active)
+    -- Actions may have changed state while asleep (Wi-Fi, servers).
+    Bottombar.refreshActionStates(self)
+    if SUISettings:nilOrTrue("simpleui_topbar_enabled") then
+        -- Small delay to let the wakeup transition finish before refreshing
+        -- the topbar. Avoids a race with ScreenWidget:onResume() and
+        -- prevents the timer firing while the device is still mid-wakeup.
+        Topbar.scheduleRefresh(self, 0.5)
+    end
+
+    -- "Return to Home Screen on Wakeup" goes first: it overrides the reader.
+    if self:_returnToHSOnWakeup() then return end
 
     -- Outside the reader: restore the Homescreen.
     -- RS and RG have a built-in date-key guard (_stats_cache_day): they re-query
@@ -958,25 +871,23 @@ function SimpleUIPlugin:onResume()
     -- even when nothing changed. Data changes from reading are handled by
     -- onCloseDocument, which invalidates those caches before the next render.
     if not reader_active then
-        local HS = package.loaded["screens/sui_homescreen"]
-        if HS and HS._instance then
+        local SE = package.loaded["engines/sui_screen_engine"]
+        local hs_live = SE and SE.visible("hs")
+        if hs_live then
             -- Refresh the QA tap callback on the live homescreen instance.
             -- If the device suspended while the homescreen (or the touch menu
-            -- floating on top of it) was open, HS._instance survives but its
+            -- floating on top of it) was open, the instance survives but its
             -- _on_qa_tap closure may reference a stale FileManager object.
             -- Reassigning it here ensures QA buttons work on the very first
             -- tap after wakeup, without requiring the user to navigate away
             -- and reopen the homescreen.
-            local plugin_ref = self
-            HS._instance._on_qa_tap = function(aid)
-                plugin_ref:_navigate(aid, plugin_ref.ui, Config.loadTabConfig(), false)
-            end
+            hs_live._on_qa_tap = UI.makeQaTap()
             -- Use keep_cache=false so that stats modules always re-fetch from
             -- the DB on wakeup.  ScreenWidget:onResume already issued a
             -- stats-only _refresh, but this call (which fires slightly later in
             -- the same resume chain) must not override it with a keep_cache=true
             -- that reuses a potentially stale _ctx_cache.
-            HS.refresh(false)
+            SE.refresh(false)
         end
         -- Any live Custom Screen needs the same follow-up full refresh HS
         -- gets above. ScreenWidget:onResume (engines/sui_screen_engine.lua)
@@ -987,7 +898,7 @@ function SimpleUIPlugin:onResume()
         -- caller asking for it, live-but-hidden underneath it or not.
         local ScreenEngine = package.loaded["engines/sui_screen_engine"]
         if ScreenEngine then
-            for _, id in ipairs(ScreenEngine.liveScreenIds()) do
+            for _, id in ipairs(ScreenEngine.visibleScreenIds()) do
                 if id ~= "hs" then
                     ScreenEngine.refreshScreen(id, false)
                 end
@@ -995,7 +906,7 @@ function SimpleUIPlugin:onResume()
         end
         -- Re-open the Homescreen on wakeup when \"Start with Homescreen\" is set.
         if SUISettings:nilOrTrue("simpleui_enabled") then
-            Patches.showHSAfterResume(self)
+            ReaderReturn.showHSAfterResume(self)
         end
     end
 end
@@ -1020,6 +931,16 @@ function SimpleUIPlugin:onReaderReady()
         }
     end
 
+    -- Warm the stats ledger and the longest-streak memo while the book is read.
+    if package.loaded["infra/stats/sui_stats_provider"] and not self._simpleui_suspended then
+        if self._stats_prewarm then UIManager:unschedule(self._stats_prewarm) end
+        self._stats_prewarm = function()
+            local SP = package.loaded["infra/stats/sui_stats_provider"]
+            if SP then SP.prewarm() end
+        end
+        UIManager:scheduleIn(3, self._stats_prewarm)
+    end
+
     -- Warm the sidecar cache for the opened book from the reader's own
     -- in-memory settings, so that onCloseDocument has access to its
     -- pre-session summary state even if the file browser didn't scan it
@@ -1028,7 +949,7 @@ function SimpleUIPlugin:onReaderReady()
     local ui  = RUI and RUI.instance
     local fp  = ui and ui.document and ui.document.file
     local ds  = ui and ui.doc_settings
-    local SH  = package.loaded["modules/module_books_shared"]
+    local SH  = package.loaded["modules/sui_module_books_shared"]
     if not (fp and ds and SH and SH._cachePut) then return end
 
     local doc_props = ds:readSetting("doc_props")
@@ -1053,13 +974,13 @@ function SimpleUIPlugin:_recordCritterReactions()
     local summary = doc_settings:readSetting("summary")
     local props = doc_settings:readSetting("doc_props")
     local ok, err = pcall(function()
-        local Reactions = require("modules/critter/reactions")
+        local Reactions = require("modules/critter/sui_reactions")
         for _i, reaction in ipairs(Reactions.closeReactions(
                 session, summary and summary.status, props and props.title, os.time())) do
             Reactions.record(reaction.kind, reaction.data)
         end
         -- A session started in time may meet a deadline challenge.
-        local Challenge = require("modules/critter/challenge")
+        local Challenge = require("modules/critter/sui_challenge")
         local state = Challenge.read()
         local updated = Challenge.sessionStarted(state, session.at)
         if updated ~= state then Challenge.write(updated) end
@@ -1068,6 +989,10 @@ function SimpleUIPlugin:_recordCritterReactions()
 end
 
 function SimpleUIPlugin:onCloseDocument()
+    if self._stats_prewarm then
+        UIManager:unschedule(self._stats_prewarm)
+        self._stats_prewarm = nil
+    end
     -- Consume _closing_via_gesture unconditionally before any early return,
     -- so the flag never leaks to a subsequent close if this handler bails out
     -- (e.g. while the plugin is suspended).
@@ -1115,13 +1040,13 @@ function SimpleUIPlugin:onCloseDocument()
     -- silently falls through to the ordinary text notice further down.
     local cover_shown = false
     if not is_reload then
-        if Patches and Patches.CoverTransition and Patches.CoverTransition.isCloseEnabled() then
+        if CoverTransition.isCloseEnabled() then
             local orig_show = WindowHooks.origShow()
             local live_doc  = self.ui and self.ui.document
-            local ok_ct, shown = pcall(Patches.CoverTransition.show, closed_fp, orig_show, live_doc)
+            local ok_ct, shown = pcall(CoverTransition.show, closed_fp, orig_show, live_doc)
             cover_shown = ok_ct and shown
             if cover_shown then
-                Patches.CoverTransition.scheduleAutoClose(0.5)
+                CoverTransition.scheduleAutoClose(0.5)
             end
         end
     end
@@ -1165,20 +1090,25 @@ function SimpleUIPlugin:onCloseDocument()
         end
 
         local suppress = is_reload or cover_shown
+        -- The parked Home Screen is shown at once: no notice is needed.
+        local RUI = package.loaded["apps/reader/readerui"]
+        local raises_parked = not is_reload and RUI
+            and ReaderReturn.closeRaisesParkedScreen(RUI.instance)
 
-        if (notice_mode == "always" and not suppress)
-                or (notice_mode == "gesture_only" and via_gesture) then
+        if not raises_parked and ((notice_mode == "always" and not suppress)
+                or (notice_mode == "gesture_only" and via_gesture)) then
             -- UIManager:show() respects honor_silent_mode on InfoMessage, which
             -- means the notice is silently dropped when the Dispatcher has put
             -- the UIManager into silent mode to batch multiple gesture actions.
             -- Bypass silent mode for the sticky show + repaint, then restore.
             local was_silent = UIManager:isInSilentMode()
             if was_silent then UIManager:setSilentMode(false) end
-            -- Hold the widget so closeClosingNotice (sui_patches) can dismiss it
+            -- Hold the widget so closeClosingNotice (infra/patches/sui_nav_state) can dismiss it
             -- when the Homescreen becomes visible. timeout=0.0 is a safety net
             -- for paths that never raise the HS.
             self._closing_notice = UI.Notify.sticky(_("Closing book…"), { timeout = 0.0 })
             if was_silent then UIManager:setSilentMode(true) end
+            Perf.mark("closing notice shown")
         end
     end
 
@@ -1189,24 +1119,13 @@ function SimpleUIPlugin:onCloseDocument()
     -- module can be enabled on any of them, each with its own pfx, so unlike
     -- the single-screen era this cannot be decided from one flat check.
     local screen_ids = ScreenEngine.knownScreenIds()
-    local live_ids    = ScreenEngine.liveScreenIds()
-
-    -- Fast-path: nothing is currently live, and the only known screen (the
-    -- built-in Homescreen — no Custom Screen has been touched this session)
-    -- is already flagged for rebuild. Nothing further to do — the next open
-    -- will rebuild from scratch. Avoids loading the Registry and all module
-    -- pcalls. Only taken when NO screen at all is currently live, since a
-    -- live screen always needs its own fresh check below.
-    if #live_ids == 0 and #screen_ids == 1 and ScreenEngine.needsRefresh("hs") then
-        return
-    end
 
     -- Registry is already loaded (moduleregistry was pre-loaded at boot via
     -- scheduleIn(2)); use package.loaded to avoid a pcall on the hot path.
     -- Fall back to pcall only if it hasn't been loaded yet.
-    local Registry = package.loaded["modules/moduleregistry"]
+    local Registry = package.loaded["modules/sui_moduleregistry"]
     if not Registry then
-        local ok, reg = pcall(require, "modules/moduleregistry")
+        local ok, reg = pcall(require, "modules/sui_moduleregistry")
         if not ok then return end
         Registry = reg
     end
@@ -1225,7 +1144,6 @@ function SimpleUIPlugin:onCloseDocument()
     -- block re-deciding activity against a single hardcoded pfx.
     local mod_rg   = Registry.get("reading_goals")
     local mod_cr   = Registry.get("currently")
-    local mod_cd   = Registry.get("coverdeck")
 
     local stats_active_for     = {}
     local currently_active_for = {}
@@ -1243,7 +1161,7 @@ function SimpleUIPlugin:onCloseDocument()
         any_stats_active = any_stats_active or s_active
 
         local c_active  = mod_cr and Registry.isEnabled(mod_cr, pfx) or false
-        local cd_active = mod_cd and Registry.isEnabled(mod_cd, pfx) or false
+        local cd_active = Registry.isBaseEnabled("coverdeck", pfx)
         currently_active_for[id] = c_active
         coverdeck_active_for[id] = cd_active
         any_currently_active = any_currently_active or c_active
@@ -1268,12 +1186,12 @@ function SimpleUIPlugin:onCloseDocument()
     -- UIManager:close() → onCloseWidget, which runs after this handler — and
     -- are recounted only when that sync changed the ledger.
     if any_stats_active then
-        local SP = package.loaded["modules/module_stats_provider"]
+        local SP = package.loaded["infra/stats/sui_stats_provider"]
         -- Fall back to pcall require: the module may not be in package.loaded yet
         -- if no screen was opened this session (e.g. the user went straight
         -- from boot to the reader without visiting any SimpleUI screen).
         if not SP then
-            local ok_sp, m = pcall(require, "modules/module_stats_provider")
+            local ok_sp, m = pcall(require, "infra/stats/sui_stats_provider")
             if ok_sp then SP = m end
         end
         if SP then
@@ -1331,7 +1249,7 @@ function SimpleUIPlugin:onCloseDocument()
     if any_currently_active then
         for _, id in ipairs(screen_ids) do
             if currently_active_for[id] then
-                local inst = ScreenEngine.getInstance(id)
+                local inst = ScreenEngine.alive(id)
                 if inst then
                     inst._cached_books_state = nil
                 else
@@ -1348,7 +1266,7 @@ function SimpleUIPlugin:onCloseDocument()
         -- Surgical invalidation, mirroring the Cover Deck block below: evict
         -- only the closed book's cached stats when its md5 is known, falling
         -- back to a full flush otherwise.
-        local MC = package.loaded["modules/module_currently"]
+        local MC = package.loaded["modules/sui_module_currently"]
         if MC then
             if closed_md5 and MC.invalidateCacheForMd5 then
                 MC.invalidateCacheForMd5(closed_md5)
@@ -1364,10 +1282,10 @@ function SimpleUIPlugin:onCloseDocument()
     -- may be active alone.
     if any_coverdeck_active then
         -- Surgically evict only the closed book's stats from the cache.
-        -- All other carousel entries are unaffected. module_coverdeck.lua's
+        -- All other carousel entries are unaffected. sui_module_coverdeck.lua's
         -- cache is shared across every screen (keyed by md5, not by screen
         -- id), so this runs once regardless of how many screens show it.
-        local MCD = package.loaded["modules/module_coverdeck"]
+        local MCD = package.loaded["modules/sui_module_coverdeck"]
         if MCD then
             if closed_md5 and MCD.invalidateCacheForMd5 then
                 -- Fast path: only evict the one book that changed.
@@ -1385,7 +1303,7 @@ function SimpleUIPlugin:onCloseDocument()
         -- on the next deferred _refresh() tick. Also reset the session index
         -- so the carousel returns to fps[1] once fresh data lands.
         --
-        -- Deliberately mirrors SP.invalidate() in module_stats_provider.lua:
+        -- Deliberately mirrors SP.invalidate() in sui_stats_provider.lua:
         -- that function clears only _cache_day (the "needs recompute" flag)
         -- and explicitly does NOT touch _cache, so SP.getStale() keeps
         -- returning the previous day's numbers for one frame after a
@@ -1404,7 +1322,7 @@ function SimpleUIPlugin:onCloseDocument()
         -- _cache.
         for _, id in ipairs(screen_ids) do
             if coverdeck_active_for[id] then
-                local inst = ScreenEngine.getInstance(id)
+                local inst = ScreenEngine.alive(id)
                 if inst then
                     inst._cached_books_state = nil
                     if inst._ctx_cache then
@@ -1436,7 +1354,7 @@ function SimpleUIPlugin:onCloseDocument()
     -- flush the entire cache, discarding valid entries for all other books.
     local any_book_mod_active = any_currently_active or any_coverdeck_active
     if any_book_mod_active and closed_fp then
-        local SH = package.loaded["modules/module_books_shared"]
+        local SH = package.loaded["modules/sui_module_books_shared"]
         if SH and SH.invalidateSidecarCache then
             SH.invalidateSidecarCache(closed_fp)
         end
@@ -1447,32 +1365,15 @@ function SimpleUIPlugin:onCloseDocument()
     for _, id in ipairs(screen_ids) do
         if needs_refresh_for[id] then
             local book_mod_active = currently_active_for[id] or coverdeck_active_for[id]
-            local inst = ScreenEngine.getInstance(id)
+            local inst = ScreenEngine.alive(id)
             if inst then
                 if is_reload then
-                    -- Defensive branch, not expected to trigger in normal
-                    -- operation. It used to guard against a real hazard: the
-                    -- old ReaderUI being torn down and a new one shown in its
-                    -- place in the same synchronous call chain
-                    -- (ReaderUI:reloadDocument, triggered by a font size,
-                    -- margin, line spacing, or other CRE setting change),
-                    -- with a ScreenWidget instance still parked, hidden,
-                    -- under the reader from before the soft-park architecture
-                    -- was retired. Refreshing it there would have
-                    -- UIManager:setDirty()'d it while it was briefly the
-                    -- topmost widget (old reader gone, new reader not shown
-                    -- yet), producing a visible flash to this screen and
-                    -- back.
-                    --
-                    -- Since ScreenWidget:onShowingReader() now closes the
-                    -- screen the moment a book is opened (see
-                    -- engines/sui_screen_engine.lua), ScreenEngine.getInstance(id)
-                    -- is nil throughout the entire time a book is open —
-                    -- including across a reload — so `inst` above should
-                    -- never be truthy here anymore. Kept as a safety net
-                    -- rather than removed, in case a future change
-                    -- reintroduces a scenario where a screen instance
-                    -- survives underneath the reader.
+                    -- A reload (ReaderUI:reloadDocument after a font, margin
+                    -- or other CRE setting change) tears the old reader down
+                    -- and shows a new one in the same call chain. A screen
+                    -- parked beneath the reader (Fast Book Closing) is
+                    -- briefly topmost then, so repainting it now would flash
+                    -- it on screen.
                     --
                     -- Nothing on this screen has actually changed: the book's
                     -- status/percent_finished are unaffected by a reformat,
@@ -1528,7 +1429,7 @@ function SimpleUIPlugin:onBookMetadataChanged(_prop_updated)
 
     -- Flush the entire sidecar mtime-cache.  The next prefetchBooks() will
     -- re-open each sidecar and repopulate the cache from fresh disk state.
-    local SH = package.loaded["modules/module_books_shared"]
+    local SH = package.loaded["modules/sui_module_books_shared"]
     if SH and SH.invalidateSidecarCache then
         SH.invalidateSidecarCache()  -- nil → flush all
     end
@@ -1536,11 +1437,12 @@ function SimpleUIPlugin:onBookMetadataChanged(_prop_updated)
     -- Discard the cached prefetch state and refresh (keep_cache=false,
     -- books_only=true) on every screen that is currently live, so
     -- _buildCtx() is forced to call prefetchBooks() from scratch on each.
-    for _, id in ipairs(ScreenEngine.liveScreenIds()) do
-        local screen = ScreenEngine.getInstance(id)
+    for _, id in ipairs(ScreenEngine.knownScreenIds()) do
+        local screen = ScreenEngine.alive(id)
         if screen then
             screen._cached_books_state = nil
-            screen:_refresh(false, true)
+            -- A parked screen is refreshed when it comes back.
+            if not screen._parked then screen:_refresh(false, true) end
         end
     end
 end
@@ -1581,30 +1483,22 @@ function SimpleUIPlugin:_registerTouchZones(fm_self)
     Topbar.registerTouchZones(self, fm_self)
 end
 
-function SimpleUIPlugin:_scheduleTopbarRefresh(delay)
-    Topbar.scheduleRefresh(self, delay)
-end
-
-function SimpleUIPlugin:_refreshTopbar()
-    Topbar.refresh(self)
-end
-
 -- ---------------------------------------------------------------------------
--- Bottombar delegation
+-- Router delegation
 -- ---------------------------------------------------------------------------
 
-function SimpleUIPlugin:_onTabTap(action_id, fm_self)
-    Bottombar.onTabTap(self, action_id, fm_self)
+function SimpleUIPlugin:_activateAction(action_id, fm_self, opts)
+    Router.activate(self, action_id, fm_self, opts)
 end
 
-function SimpleUIPlugin:_navigate(action_id, fm_self, tabs, force)
-    Bottombar.navigate(self, action_id, fm_self, tabs, force)
+function SimpleUIPlugin:_navigate(action_id, fm_self, tabs, already_active)
+    Router.navigate(self, action_id, fm_self, tabs, already_active)
 end
 
 function SimpleUIPlugin:_refreshCurrentView()
     local tabs      = Config.loadTabConfig()
     local action_id = self.active_action or tabs[1] or "home"
-    self:_navigate(action_id, self.ui, tabs)
+    self:_navigate(action_id, self.ui, tabs, false)
 end
 
 function SimpleUIPlugin:_rebuildAllNavbars()
@@ -1617,15 +1511,6 @@ end
 
 function SimpleUIPlugin:_restoreTabInFM(tabs, prev_action)
     Bottombar.restoreTabInFM(self, tabs, prev_action)
-end
-
-function SimpleUIPlugin:_doWifiToggle()
-    local QA = package.loaded["features/sui_quickactions"] or require("features/sui_quickactions")
-    QA.doWifiToggle(self)
-end
-
-function SimpleUIPlugin:_doRotateScreen()
-    Bottombar.doRotateScreen()
 end
 
 function SimpleUIPlugin:_showFrontlightDialog()

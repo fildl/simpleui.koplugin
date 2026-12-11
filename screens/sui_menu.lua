@@ -1,4 +1,4 @@
--- menu.lua — Simple UI
+-- sui_menu.lua — Simple UI
 -- Builds the settings menus (Top Bar, Navigation Bar, Quick Actions,
 -- Pagination Bar, ...) that the SUI Settings Window and the bars show.
 -- Returns an installer: require("screens/sui_menu")(SimpleUIPlugin) defines
@@ -31,6 +31,7 @@ local Accent    = require("infra/sui_accent")
 local Bottombar = require("screens/sui_bottombar")
 local SUISettings = require("infra/sui_store")
 local Backdrop    = require("infra/sui_backdrop")
+local Text        = require("infra/sui_text")
 
 -- Asks for the top bar custom text; `on_set(text)` runs once it is stored.
 local function promptCustomText(on_set)
@@ -138,22 +139,20 @@ SimpleUIPlugin._buildMenus = function(self)
     -- Pass `{ keep_wallpaper = true }` when the wallpaper image is unchanged.
     local function _applyFullLayoutRefresh(opts)
         plugin:_rewrapAllWidgets()
-        local Patches = package.loaded["infra/sui_patches"]
-        if Patches and Patches.injectWallpaperIntoFullscreenWidget then
+        local WallpaperPatch = package.loaded["features/sui_wallpaper_patch"]
+        if WallpaperPatch then
             local core_ok, core = pcall(require, "infra/sui_core")
             local stack = core_ok and core.getWindowStack and core.getWindowStack()
             if stack then
                 for _, entry in ipairs(stack) do
                     if entry.widget and entry.widget._navbar_injected then
-                        pcall(Patches.injectWallpaperIntoFullscreenWidget, entry.widget)
+                        pcall(WallpaperPatch.injectWallpaperIntoFullscreenWidget, entry.widget)
                     end
                 end
             end
         end
-        local HS = package.loaded["screens/sui_homescreen"]
-        if HS and HS.rebuildLayout then
-            HS.rebuildLayout(opts)
-        end
+        local SE = package.loaded["engines/sui_screen_engine"]
+        if SE then SE.rebuildAllLayouts(opts) end
         local FM = package.loaded["apps/filemanager/filemanager"]
         if FM and FM.instance then
             FM.instance._navbar_inner = nil
@@ -268,10 +267,9 @@ SimpleUIPlugin._buildMenus = function(self)
                 elseif id == "home" then
                     cached_labels[id] = _homeLabel()
                 else
-                    -- QA.getEntry resolves built-ins AND externally registered
-                    -- actions (e.g. a Custom Screen's QA), unlike the raw
-                    -- ACTION_BY_ID lookup this used to fall back to.
-                    cached_labels[id] = QA.getEntry(id).label
+                    -- QA.getMenuLabel resolves built-ins AND externally registered
+                    -- actions (e.g. a Custom Screen's QA).
+                    cached_labels[id] = QA.getMenuLabel(id)
                 end
             end
             return cached_labels[id]
@@ -329,10 +327,9 @@ SimpleUIPlugin._buildMenus = function(self)
         if not id then return "?" end
         if id:match("^custom_qa_%d+$") then return getCustomQAConfig(id).label end
         if id == "home" then return _homeLabel() end
-        -- QA.getEntry resolves built-ins AND externally registered actions
-        -- (e.g. a Custom Screen's QA); the old ACTION_BY_ID-only lookup
-        -- silently fell back to the raw id for anything not in that table.
-        return QA.getEntry(id).label
+        -- QA.getMenuLabel resolves built-ins AND externally registered actions
+        -- (e.g. a Custom Screen's QA).
+        return QA.getMenuLabel(id)
     end
 
     -- Every action a tab can show on this device.
@@ -385,6 +382,19 @@ SimpleUIPlugin._buildMenus = function(self)
                 plugin:_scheduleRebuild()
             end,
         }
+    end
+
+    -- Forward-declare _reapplyAllTitlebars here so it is in scope for every
+    -- closure below that calls it (visibility toggles, arrange on_save, etc).
+    -- A closure captures only the locals in scope where it is defined.
+    local _reapplyAllTitlebars
+    _reapplyAllTitlebars = function()
+        local Titlebar = require("screens/sui_titlebar")
+        local FM = package.loaded["apps/filemanager/filemanager"]
+        local fm = FM and FM.instance
+        local stack = require("infra/sui_core").getWindowStack()
+        Titlebar.reapplyAll(fm, stack)
+        if fm then UIManager:setDirty(fm[1], "ui") end
     end
 
     -- -----------------------------------------------------------------------
@@ -491,8 +501,8 @@ SimpleUIPlugin._buildMenus = function(self)
                                 SUISettings:saveSetting("simpleui_bar_dotpager_always", true)
                             end
                             plugin:_scheduleRebuild()
-                            local ok_hs, HS = pcall(require, "screens/sui_homescreen")
-                            if ok_hs and HS then HS.refresh(true) end
+                            local ok_se, ScreenEngine = pcall(require, "engines/sui_screen_engine")
+                            if ok_se and ScreenEngine then ScreenEngine.refresh(true) end
                         end,
                         keep_menu_open = true,
                     },
@@ -513,8 +523,8 @@ SimpleUIPlugin._buildMenus = function(self)
                                 SUISettings:saveSetting("simpleui_bar_dotpager_always", false)
                             end
                             plugin:_scheduleRebuild()
-                            local ok_hs, HS = pcall(require, "screens/sui_homescreen")
-                            if ok_hs and HS then HS.refresh(true) end
+                            local ok_se, ScreenEngine = pcall(require, "engines/sui_screen_engine")
+                            if ok_se and ScreenEngine then ScreenEngine.refresh(true) end
                         end,
                         keep_menu_open = true,
                     },
@@ -531,8 +541,8 @@ SimpleUIPlugin._buildMenus = function(self)
                         callback     = function()
                             if SUISettings:isTrue("simpleui_hs_pagination_hidden") then return end
                             SUISettings:saveSetting("simpleui_hs_pagination_hidden", true)
-                            local ok_hs, HS = pcall(require, "screens/sui_homescreen")
-                            if ok_hs and HS then HS.refresh(true) end
+                            local ok_se, ScreenEngine = pcall(require, "engines/sui_screen_engine")
+                            if ok_se and ScreenEngine then ScreenEngine.refresh(true) end
                         end,
                         keep_menu_open = true,
                     },
@@ -584,8 +594,8 @@ SimpleUIPlugin._buildMenus = function(self)
         }
 
         -- ── Number of pages in the title bar ─────────────────────────────────
-        -- The page count lives in the title bar subtitle, which only the classic
-        -- style has.
+        -- The classic style shows the page count in the title bar subtitle;
+        -- the tabs style at the right end of its bar.
         local Titlebar = require("screens/sui_titlebar")
         if Titlebar.getStyle() == Titlebar.STYLE_CLASSIC then
             items[#items + 1] = {
@@ -593,11 +603,23 @@ SimpleUIPlugin._buildMenus = function(self)
                 checked_func = function()
                     return SUISettings:isTrue("simpleui_bar_pagination_show_subtitle")
                 end,
-                help_text    = _("Shows \"Page X of Y\" in the title bar subtitle when browsing the library, history or collections.\nNavpager enables this automatically.\nNot available when Navpager is active."),
+                help_text    = _("Shows \"Page X of Y\" in the title bar subtitle when browsing the library, history or collections.\nAlways active when Navpager is selected."),
                 callback     = function()
                     local on = SUISettings:isTrue("simpleui_bar_pagination_show_subtitle")
                     SUISettings:saveSetting("simpleui_bar_pagination_show_subtitle", not on)
                     plugin:_scheduleRebuild()
+                end,
+                keep_menu_open = true,
+            }
+        else
+            local page_id = Titlebar.PAGE_ID
+            items[#items + 1] = {
+                text         = _("Show Page Count in Title Bar"),
+                checked_func = function() return Titlebar.isItemVisible(page_id) end,
+                help_text    = _("Shows the current and total pages (e.g. 3/12) in the title bar when browsing the library, history or collections."),
+                callback     = function()
+                    Titlebar.setItemVisible(page_id, not Titlebar.isItemVisible(page_id))
+                    _reapplyAllTitlebars()
                 end,
                 keep_menu_open = true,
             }
@@ -666,19 +688,19 @@ SimpleUIPlugin._buildMenus = function(self)
                 local SEP_CENTER = "__sep_center__"
                 local SEP_RIGHT  = "__sep_right__"
                 local sort_items = {}
-                sort_items[#sort_items + 1] = { text = _("Left"):upper(), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
+                sort_items[#sort_items + 1] = { text = Text.upper(_("Left")), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
                 for _i, key in ipairs(cfg.order_left) do
                     if cfg.side[key] ~= "hidden" then
                         sort_items[#sort_items + 1] = { text = TOPBAR_ITEM_LABEL(key), orig_item = key }
                     end
                 end
-                sort_items[#sort_items + 1] = { text = _("Center"):upper(), orig_item = SEP_CENTER, is_divider = true }
+                sort_items[#sort_items + 1] = { text = Text.upper(_("Center")), orig_item = SEP_CENTER, is_divider = true }
                 for _i, key in ipairs(cfg.order_center) do
                     if cfg.side[key] == "center" then
                         sort_items[#sort_items + 1] = { text = TOPBAR_ITEM_LABEL(key), orig_item = key }
                     end
                 end
-                sort_items[#sort_items + 1] = { text = _("Right"):upper(), orig_item = SEP_RIGHT, is_divider = true }
+                sort_items[#sort_items + 1] = { text = Text.upper(_("Right")), orig_item = SEP_RIGHT, is_divider = true }
                 for _i, key in ipairs(cfg.order_right) do
                     if cfg.side[key] ~= "hidden" then
                         sort_items[#sort_items + 1] = { text = TOPBAR_ITEM_LABEL(key), orig_item = key }
@@ -875,15 +897,15 @@ SimpleUIPlugin._buildMenus = function(self)
                                 }
                             end
                             
-                            sort_items[#sort_items + 1] = { text = _("Left"):upper(), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
+                            sort_items[#sort_items + 1] = { text = Text.upper(_("Left")), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
                             for _, key in ipairs(cfg.order_left) do
                                 if (cfg.side[key] or "hidden") ~= "hidden" then add_item(key) end
                             end
-                            sort_items[#sort_items + 1] = { text = _("Center"):upper(), orig_item = SEP_CENTER, is_divider = true }
+                            sort_items[#sort_items + 1] = { text = Text.upper(_("Center")), orig_item = SEP_CENTER, is_divider = true }
                             for _, key in ipairs(cfg.order_center) do
                                 if (cfg.side[key] or "hidden") == "center" then add_item(key) end
                             end
-                            sort_items[#sort_items + 1] = { text = _("Right"):upper(), orig_item = SEP_RIGHT, is_divider = true }
+                            sort_items[#sort_items + 1] = { text = Text.upper(_("Right")), orig_item = SEP_RIGHT, is_divider = true }
                             for _, key in ipairs(cfg.order_right) do
                                 if (cfg.side[key] or "hidden") == "right" then add_item(key) end
                             end
@@ -1003,6 +1025,27 @@ SimpleUIPlugin._buildMenus = function(self)
                 checked_func   = function() return Config.getWifiHideWhenOff() end,
                 callback = function()
                     Config.setWifiHideWhenOff(not Config.getWifiHideWhenOff())
+                    plugin:_scheduleRebuild()
+                end,
+            },
+            Config.makeRadioSubmenuItem{
+                text    = _("Battery Icon"),
+                options = {
+                    { value = "glyph",  label = _("Symbol") },
+                    { value = "fill",   label = _("Charge bar") },
+                    { value = "number", label = _("Number inside") },
+                },
+                get     = Config.getTopbarBatteryStyle,
+                set     = Config.setTopbarBatteryStyle,
+                refresh = function() plugin:_scheduleRebuild() end,
+            },
+            {
+                text           = _("Battery Percentage"),
+                keep_menu_open = true,
+                enabled_func   = function() return Config.getTopbarBatteryStyle() ~= "number" end,
+                checked_func   = function() return Config.getTopbarBatteryPercent() end,
+                callback = function()
+                    Config.setTopbarBatteryPercent(not Config.getTopbarBatteryPercent())
                     plugin:_scheduleRebuild()
                 end,
             },
@@ -1230,24 +1273,6 @@ SimpleUIPlugin._buildMenus = function(self)
     -- Title Bar menu builder
     -- -----------------------------------------------------------------------
 
-    -- Forward-declare _reapplyAllTitlebars here so it is in scope for every
-    -- closure below that calls it (visibility toggles, arrange on_save, etc).
-    -- It used to be declared local further down, after those closures had
-    -- already been written — since Lua resolves a free variable against
-    -- whatever local is in scope at the point the closure is defined, those
-    -- earlier call sites captured no local at all and hit the global
-    -- namespace instead, crashing with "attempt to call global
-    -- '_reapplyAllTitlebars' (a nil value)" on any Titlebar Buttons change.
-    local _reapplyAllTitlebars
-    _reapplyAllTitlebars = function()
-        local Titlebar = require("screens/sui_titlebar")
-        local FM = package.loaded["apps/filemanager/filemanager"]
-        local fm = FM and FM.instance
-        local stack = require("infra/sui_core").getWindowStack()
-        Titlebar.reapplyAll(fm, stack)
-        if fm then UIManager:setDirty(fm[1], "ui") end
-    end
-
     -- Builds a visibility toggle list for one context ("fm" or "sub").
     local function makeTitleBarItemsForCtx(ctx)
         local Titlebar = require("screens/sui_titlebar")
@@ -1294,7 +1319,7 @@ SimpleUIPlugin._buildMenus = function(self)
         local sort_items = {}
 
         sort_items[#sort_items + 1] = {
-            text = _("Left"):upper(), orig_item = SEP_LEFT, is_divider = true, pin_top = true,
+            text = Text.upper(_("Left")), orig_item = SEP_LEFT, is_divider = true, pin_top = true,
         }
         -- Only list currently visible items here. Hidden items are preserved
         -- separately by the "preserve hidden items" step in on_save() below,
@@ -1309,7 +1334,7 @@ SimpleUIPlugin._buildMenus = function(self)
             end
         end
         sort_items[#sort_items + 1] = {
-            text = _("Right"):upper(), orig_item = SEP_RIGHT, is_divider = true,
+            text = Text.upper(_("Right")), orig_item = SEP_RIGHT, is_divider = true,
         }
         for _i, id in ipairs(cfg.order_right) do
             if labels[id] and Titlebar.isItemVisible(id) then
@@ -1346,9 +1371,7 @@ SimpleUIPlugin._buildMenus = function(self)
                 -- Preserve hidden items at the end of each order list. seen_left and
                 -- seen_right guard against re-adding an id already placed above. With
                 -- the sort_items visibility filter above, that should not happen, but
-                -- this also defends against order_left/order_right that already have a
-                -- duplicate saved from before this fix (repeated use of this menu could
-                -- accumulate duplicates without it).
+                -- this also drops duplicates already saved in order_left/order_right.
                 local seen_left, seen_right = {}, {}
                 for _i, id in ipairs(new_left)  do seen_left[id]  = true end
                 for _i, id in ipairs(new_right) do seen_right[id] = true end
@@ -1501,13 +1524,13 @@ SimpleUIPlugin._buildMenus = function(self)
 
                                 local cfg = cfg_getter()
                                 local sort_items = {}
-                                sort_items[#sort_items + 1] = { text = _("Left"):upper(), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
+                                sort_items[#sort_items + 1] = { text = Text.upper(_("Left")), orig_item = SEP_LEFT, is_divider = true, pin_top = true }
                                 for _i, key in ipairs(cfg.order_left) do
                                     if Titlebar.isItemVisible(key) and labels[key] then
                                         sort_items[#sort_items + 1] = { text = labels[key](), orig_item = key }
                                     end
                                 end
-                                sort_items[#sort_items + 1] = { text = _("Right"):upper(), orig_item = SEP_RIGHT, is_divider = true }
+                                sort_items[#sort_items + 1] = { text = Text.upper(_("Right")), orig_item = SEP_RIGHT, is_divider = true }
                                 for _i, key in ipairs(cfg.order_right) do
                                     if Titlebar.isItemVisible(key) and labels[key] then
                                         sort_items[#sort_items + 1] = { text = labels[key](), orig_item = key }
@@ -1789,6 +1812,21 @@ SimpleUIPlugin._buildMenus = function(self)
             }
         end
 
+        -- What the library search button opens, in both styles.
+        local SearchAction = require("features/library/sui_search_action")
+        local function fm() return require("apps/filemanager/filemanager").instance end
+        local search_row = Config.makeRadioSubmenuItem{
+            text         = _("Search Button"),
+            help_text    = _("What the search button in the library title bar opens. A long press on the button also lets you choose. Calibre metadata search needs the Calibre plugin and only finds books sent from Calibre."),
+            enabled_func = function()
+                local Titlebar = titlebar()
+                return Titlebar.isEnabled() and Titlebar.isItemVisible(Titlebar.SEARCH_ID)
+            end,
+            options      = function() return SearchAction.options(fm()) end,
+            get = function() return SearchAction.getEffective(fm()) end,
+            set = SearchAction.set,
+        }
+
         return Config.buildModuleMenu({
             master     = master,
             items      = items,
@@ -1796,6 +1834,7 @@ SimpleUIPlugin._buildMenus = function(self)
                 size  = { size_row },
                 extra = appendItem({ style_row }, makeBarSurfaceMenu("titlebar", ctx_menu)),
             },
+            behaviour  = { search_row },
         }, ctx_menu)
     end
 
@@ -1831,7 +1870,7 @@ SimpleUIPlugin._buildMenus = function(self)
         refresh = refreshHomescreen,
     }
 
-    local Registry = require("modules/moduleregistry")
+    local Registry = require("modules/sui_moduleregistry")
 
     -- Returns number of active modules for a given ctx.
     local function countModules(ctx)
@@ -1844,7 +1883,7 @@ SimpleUIPlugin._buildMenus = function(self)
         local available = {}
         for _i, id in ipairs(QA.allIds()) do
             if actionAvailable(id) then
-                available[#available+1] = { id = id, label = id == "home" and Config.homeLabel() or QA.getEntry(id).label }
+                available[#available+1] = { id = id, label = id == "home" and Config.homeLabel() or QA.getMenuLabel(id) }
             end
         end
         for _i, qa_id in ipairs(getCustomQAList()) do
@@ -1859,7 +1898,7 @@ SimpleUIPlugin._buildMenus = function(self)
         local items_key  = ctx.pfx_qa .. slot_n .. "_items"
         local labels_key = ctx.pfx_qa .. slot_n .. "_labels"
         local slot_label = _("Quick Actions Row")
-        local MAX_QA_ITEMS = require("modules/module_quick_actions").maxItems(slot_n, ctx.pfx)
+        local MAX_QA_ITEMS = require("modules/sui_module_quick_actions").maxItems(slot_n, ctx.pfx)
         local function getItems() return SUISettings:readSetting(items_key) or {} end
         local function isSelected(id)
             for _i, v in ipairs(getItems()) do if v == id then return true end end
@@ -2358,7 +2397,8 @@ SimpleUIPlugin._buildMenus = function(self)
         local book_items = {
             {
                 text = _("Closing Book Notice"),
-                help_text = _("Show a brief \"Closing book…\" notice when closing a book, preventing accidental double-taps while e-ink refreshes."),
+                help_text = _("Show a brief \"Closing book…\" notice when closing a book, preventing accidental double-taps while e-ink refreshes.")
+                    .. "\n\n" .. _("With Fast Book Closing on, the notice only shows when the Home Screen has to be rebuilt."),
                 sub_item_table = {
                     {
                         text = _("Always"),
@@ -2669,8 +2709,8 @@ SimpleUIPlugin._buildMenus = function(self)
                 text = _("Modules"),
                 sub_item_table_func = function() return makeModulesMenu(HOMESCREEN_CTX) end,
             },
-            -- Moved here from the "Style" section: see screens/sui_settings_window.lua's
-            -- buildHomeScreenSettings for the equivalent move in the SUIWindow tree.
+            -- Same place as in screens/sui_settings_window.lua's
+            -- buildHomeScreenSettings (SUIWindow tree).
             {
                 text = _("Wallpaper"),
                 sub_item_table_func = function(tm)
@@ -2683,8 +2723,8 @@ SimpleUIPlugin._buildMenus = function(self)
                     local P = require("features/sui_presets")
                     return P.makeMenuItems{
                         on_apply       = function()
-                            local HS = package.loaded["screens/sui_homescreen"]
-                            if HS and HS.rebuildLayout then HS.rebuildLayout() end
+                            local SE = package.loaded["engines/sui_screen_engine"]
+                            if SE then SE.rebuildAllLayouts() end
                             refreshHomescreen()
                             _applyFullLayoutRefresh()
                         end,
@@ -2862,6 +2902,11 @@ SimpleUIPlugin._buildMenus = function(self)
             text = _("Shadow"),
             sub_item_table_func = function()
                 local SUIStyle = require("features/sui_style")
+                local function refreshLibrary()
+                    local ok_fc, FC = pcall(require, "features/library/sui_foldercovers")
+                    if ok_fc and FC then FC.invalidateCache() end
+                    _refreshFC()
+                end
                 -- One checkbox per surface; `refresh` redraws that surface.
                 local function scopeItem(label, scope, refresh)
                     return {
@@ -2875,11 +2920,13 @@ SimpleUIPlugin._buildMenus = function(self)
                     }
                 end
                 return {
-                    scopeItem(_("Library"), SUIStyle.SHADOW_LIBRARY, function()
-                        local ok_fc, FC = pcall(require, "features/library/sui_foldercovers")
-                        if ok_fc and FC then FC.invalidateCache() end
-                        _refreshFC()
-                    end),
+                    {
+                        text = _("Library"),
+                        sub_item_table = {
+                            scopeItem(_("Mosaic View"), SUIStyle.SHADOW_LIBRARY, refreshLibrary),
+                            scopeItem(_("List View"), SUIStyle.SHADOW_LIBRARY_LIST, refreshLibrary),
+                        },
+                    },
                     scopeItem(_("Modules"), SUIStyle.SHADOW_MODULES, _applyFullLayoutRefresh),
                 }
             end,
@@ -2943,9 +2990,6 @@ SimpleUIPlugin._buildMenus = function(self)
                     keep_menu_open = true,
                     callback       = function()
                         FC.setSubfolderCover(not FC.getSubfolderCover())
-                        if not FC.getSubfolderCover() then
-                            FC.setRecursiveCover(false)
-                        end
                         FC.invalidateCache()
                         _refreshFC()
                     end,
@@ -2953,7 +2997,6 @@ SimpleUIPlugin._buildMenus = function(self)
                 rows[#rows + 1] = {
                     text           = _("Scan Subfolders for Covers"),
                     checked_func   = function() return FC.getRecursiveCover() end,
-                    enabled_func   = function() return FC.getSubfolderCover() end,
                     keep_menu_open = true,
                     callback       = function()
                         FC.setRecursiveCover(not FC.getRecursiveCover())
@@ -2962,6 +3005,30 @@ SimpleUIPlugin._buildMenus = function(self)
                     end,
                 }
                 return rows
+            end,
+        }
+    end
+
+    -- "View" row of a library tab (a browse mode or the collections list).
+    local function viewItem(fm, mode)
+        local SortSheet = require("features/library/sui_sort_sheet")
+        local function viewOptions()
+            local options = {}
+            for _j, option in ipairs(SortSheet.viewOptions(fm, mode)) do
+                options[#options + 1] = { value = option.id, label = option.text }
+            end
+            return options
+        end
+        return Config.makeRadioSubmenuItem{
+            text          = _("View"),
+            options       = viewOptions,
+            get           = function() return SortSheet.getView(fm, mode) end,
+            set           = function(id) SortSheet.setView(fm, mode, id) end,
+            current_label = function()
+                local current = SortSheet.getView(fm, mode)
+                for _j, option in ipairs(viewOptions()) do
+                    if option.value == current then return option.label end
+                end
             end,
         }
     end
@@ -2978,13 +3045,6 @@ SimpleUIPlugin._buildMenus = function(self)
                 text = BM.getModeLabel(mode),
                 sub_item_table_func = function()
                     local fc = fm.file_chooser
-                    local function viewOptions()
-                        local options = {}
-                        for _j, option in ipairs(SortSheet.viewOptions(fm, mode)) do
-                            options[#options + 1] = { value = option.id, label = option.text }
-                        end
-                        return options
-                    end
                     local function sortOptions()
                         local options = {}
                         for _j, group in ipairs(SortSheet.sortGroups(fc, mode)) do
@@ -2997,18 +3057,7 @@ SimpleUIPlugin._buildMenus = function(self)
                         return options
                     end
                     local sub = {
-                        Config.makeRadioSubmenuItem{
-                            text          = _("View"),
-                            options       = viewOptions,
-                            get           = function() return SortSheet.getView(fm, mode) end,
-                            set           = function(id) SortSheet.setView(fm, mode, id) end,
-                            current_label = function()
-                                local current = SortSheet.getView(fm, mode)
-                                for _j, option in ipairs(viewOptions()) do
-                                    if option.value == current then return option.label end
-                                end
-                            end,
-                        },
+                        viewItem(fm, mode),
                         Config.makeRadioSubmenuItem{
                             text          = _("Sort"),
                             options       = sortOptions,
@@ -3129,6 +3178,10 @@ SimpleUIPlugin._buildMenus = function(self)
                     sub_item_table = {
                         bimCheck(_("File Properties in List"), "hide_file_info", true,
                             { help_text = _("Shows the file type and size of each book.") }),
+                        check(_("File Size in List"), FC.getListFileSize,
+                            function() FC.setListFileSize(not FC.getListFileSize()) end,
+                            { enabled_func = function() return not BIM:getSetting("hide_file_info") end,
+                              help_text = _("Always shows the file size, whatever the sort order. Turned off, the sort order picks the detail shown.") }),
                         -- Turning it on keeps a series mode already chosen in the file browser.
                         check(_("Series in List"),
                             function() return BIM:getSetting("series_mode") ~= nil end,
@@ -3137,6 +3190,9 @@ SimpleUIPlugin._buildMenus = function(self)
                                     and "series_in_separate_line" or nil)
                             end,
                             { help_text = _("Shows the series name and number of each book.") }),
+                        check(_("Tags in List"), FC.getListTags,
+                            function() FC.setListTags(not FC.getListTags()) end,
+                            { help_text = _("Shows the Calibre tags of each book.") }),
                     },
                 },
                 {
@@ -3221,12 +3277,9 @@ SimpleUIPlugin._buildMenus = function(self)
                 keep_menu_open = true,
                 callback       = function()
                     local enabling = not FC.isEnabled()
-                    FC.setEnabled(enabling)
-                    if enabling then
-                        pcall(FC.install)
-                    else
-                        pcall(FC.uninstall)
-                    end
+                    pcall(require("infra/sui_patches").relayerLibrary, function()
+                        FC.setEnabled(enabling)
+                    end)
                     _refreshFC()
                 end,
             },
@@ -3249,9 +3302,7 @@ SimpleUIPlugin._buildMenus = function(self)
                         local ok_tb, TB = pcall(require, "screens/sui_titlebar")
                         if ok_tb and TB then pcall(TB.restore, fm2) end
                     end
-                    if enabling then
-                        pcall(BM.install)
-                    else
+                    if not enabling then
                         local fc2 = fm2 and fm2.file_chooser
                         if fc2 and fc2.path then
                             if require("features/library/sui_virtual_path").isVirtual(fc2.path) then
@@ -3259,8 +3310,9 @@ SimpleUIPlugin._buildMenus = function(self)
                             end
                         end
                         BM.setSavedMode("normal")
-                        pcall(BM.uninstall)
                     end
+                    -- The setting decides whether the library reinstalls the browser.
+                    pcall(require("infra/sui_patches").relayerLibrary, function() end)
                     if fm2 then
                         local ok_tb, TB = pcall(require, "screens/sui_titlebar")
                         if ok_tb and TB then pcall(TB.apply, fm2) end
@@ -3274,6 +3326,19 @@ SimpleUIPlugin._buildMenus = function(self)
                     return {
                         makeSeriesGroupingItem(FC),
                         makeFinishedBooksItem(FC),
+                        {
+                            text           = _("Hide Shell Scripts"),
+                            help_text      = _("Leaves .sh files, such as the KOReader launcher on Kindle, out of the library folders."),
+                            keep_menu_open = true,
+                            checked_func   = function()
+                                return require("features/library/sui_hide_scripts_patches").isEnabled()
+                            end,
+                            callback       = function()
+                                local HideScripts = require("features/library/sui_hide_scripts_patches")
+                                HideScripts.setEnabled(not HideScripts.isEnabled())
+                                _refreshFC()
+                            end,
+                        },
                         {
                             text           = _("Show Uncategorized Books"),
                             help_text      = _("Lists books without an author, series or tag as a separate group in the Authors, Series and Tags views."),
@@ -3418,15 +3483,17 @@ SimpleUIPlugin._buildMenus = function(self)
 
                     local items = tabDisplayItems(fm, extras)
 
-                    -- Collections list, drawn with SimpleUI's rows.
-                    local CollectionRows = require("features/library/sui_collection_rows")
+                    -- Collections list: its view, and the items per page of
+                    -- its list views.
+                    local CollectionRows  = require("features/library/sui_collection_rows")
+                    local CollectionViews = require("features/library/sui_collection_views")
                     items[#items + 1] = {
                         text           = _("Collections"),
-                        sub_item_table = { Config.makeSpinItem{
+                        sub_item_table = { viewItem(fm, CollectionViews.MODE), Config.makeSpinItem{
                             text          = _("Items per Page"),
                             title         = _("Items per page"),
                             info          = _("Portrait list mode"),
-                            enabled_func  = CollectionRows.isActive,
+                            enabled_func  = CollectionViews.usesPerPage,
                             get           = CollectionRows.getPerPage,
                             set           = CollectionRows.setPerPage,
                             refresh       = refreshMenu,
@@ -3552,7 +3619,7 @@ SimpleUIPlugin._buildMenus = function(self)
 
     -- Settings > Tiny Critter: the critter and its behaviour, the same on every screen.
     plugin.makeCritterMenuItems = function(ctx_menu)
-        return require("modules/critter/menu").getItems(ctx_menu, refreshHomescreen)
+        return require("modules/critter/sui_menu").getItems(ctx_menu, refreshHomescreen)
     end
 
     plugin.makeStyleMenuItems = function(ctx_menu)
@@ -3658,7 +3725,7 @@ SimpleUIPlugin._buildMenus = function(self)
             },
             -- ── Global Text Size ──────────────────────────────────────────
             -- Global scale applied to every KOReader UI text size, via a
-            -- patch on ui/font.lua's Font:getFace() (sui_patches.lua
+            -- patch on ui/font.lua's Font:getFace() (sui_style_patches.lua
             -- patchFontGetFace) — covers native menus/dialogs AND
             -- SimpleUI's own widgets alike, not just Simple UI. Does not
             -- affect the book's reading font size (crengine, separate
@@ -3910,8 +3977,6 @@ SimpleUIPlugin._buildMenus = function(self)
                         separator = true,
                     },
                     -- ── Icon Presets ──────────────────────────────────────────
-                    -- Consolidated here (previously nested under Style > Icons >
-                    -- Icon Presets, 4 levels deep).
                     {
                         text = _("Icon Presets"),
                         sub_item_table_func = function()
@@ -4303,8 +4368,21 @@ SimpleUIPlugin._buildMenus = function(self)
                         radio          = true,
                         checked_func   = function() return (SUISettings:get("simpleui_style_progress_bar_type") or "flat") == "framed" end,
                         keep_menu_open = true,
+                        separator      = true,
                         callback       = function()
                             SUISettings:set("simpleui_style_progress_bar_type", "framed")
+                            refreshHomescreen()
+                            if ctx_menu and ctx_menu.refresh then ctx_menu.refresh() end
+                        end,
+                    },
+                    {
+                        text           = _("Rounded"),
+                        help_text      = _("Progress bars get fully rounded ends, flat or framed."),
+                        checked_func   = function() return SUISettings:isTrue("simpleui_style_progress_bar_rounded") end,
+                        keep_menu_open = true,
+                        callback       = function()
+                            SUISettings:set("simpleui_style_progress_bar_rounded",
+                                not SUISettings:isTrue("simpleui_style_progress_bar_rounded"))
                             refreshHomescreen()
                             if ctx_menu and ctx_menu.refresh then ctx_menu.refresh() end
                         end,
@@ -4328,10 +4406,7 @@ SimpleUIPlugin._buildMenus = function(self)
     local function makeAboutMenuItems(ctx_menu)
         local _plugin_dir = require("infra/sui_paths").getPluginDirNoSlash()
         local ok, Meta = pcall(dofile, _plugin_dir .. "/_meta.lua")
-        if not ok or type(Meta) ~= "table" or Meta.name ~= "simpleui" then
-            local rok, rmeta = pcall(require, "_meta")
-            Meta = (rok and type(rmeta) == "table" and rmeta.name == "simpleui" and rmeta) or {}
-        end
+        if not ok or type(Meta) ~= "table" then Meta = {} end
         return {
             {
                 text           = string.format(_("Version: %s"), Meta.version or "?"),
@@ -4368,8 +4443,8 @@ SimpleUIPlugin._buildMenus = function(self)
             {
                 text                = _("Backup & Restore"),
                 -- Built lazily so the scope chooser closures are only allocated
-                -- when the user actually opens this submenu (same OPT-H pattern
-                -- as every other sub_item_table_func above).
+                -- when the user actually opens this submenu, like every other
+                -- sub_item_table_func above.
                 sub_item_table_func = function()
                     return require("features/sui_backup").makeMenuItems(ctx_menu)
                 end,
@@ -4407,14 +4482,10 @@ SimpleUIPlugin._buildMenus = function(self)
     -- Main menu entry
     -- -----------------------------------------------------------------------
 
-    -- OPT-H: All sub-menus are now built lazily via sub_item_table_func.
-    -- Previously makeNavbarMenu(), makePaginationBarMenu() and makeTopbarMenu()
-    -- were called eagerly at registration time, creating hundreds of closures
-    -- (checked_func, callback, enabled_func, etc.) even if the user never opens
-    -- the menu. With sub_item_table_func the closures are only allocated when
-    -- the user actually taps the menu entry.
+    -- All sub-menus are built lazily via sub_item_table_func, so their
+    -- closures are only allocated when the user taps the menu entry.
     --
-    -- Menu structure (reorganised):
+    -- Menu structure:
     --   Simple UI
     --   ├── [On/Off toggle]
     --   ├── Bars          ← all peripheral UI bars

@@ -1,4 +1,4 @@
--- ui.lua — Simple UI
+-- sui_core.lua — Simple UI
 -- Shared layout infrastructure: side margin, content dimensions,
 -- OverlapGroup composition (wrapWithNavbar), topbar replacement
 -- and access to the UIManager window stack.
@@ -16,7 +16,6 @@ local Device         = require("device")
 local Screen         = Device.screen
 local logger         = require("logger")
 local SUISettings = require("infra/sui_store")
-local Memory      = require("infra/sui_memory")
 local SUIStyle    = require("features/sui_style")
 local Accent      = require("infra/sui_accent")
 
@@ -37,7 +36,7 @@ local _dim = {}
 -- This is the ONE authoritative implementation of "find the current
 -- SimpleUIPlugin instance and build its standard on_qa_tap/on_goal_tap
 -- callbacks" — used by both the built-in Homescreen (via
--- infra/sui_patches.lua's _showHSCold/_makeQaTap, which now delegate here)
+-- infra/patches/'s _showHSCold/_makeQaTap, which now delegate here)
 -- and any Custom Screen (via engines/sui_screen_engine.lua's
 -- ScreenEngine.showCustomScreen). Before this, showCustomScreen passed
 -- `nil, nil` for these callbacks — Quick Actions/Action List modules placed
@@ -45,7 +44,7 @@ local _dim = {}
 -- then` guard was never true), while the exact same module on the
 -- Homescreen worked, because only the Homescreen's _showHSCold ever
 -- supplied real callbacks. Living in sui_core.lua (a base module with no
--- reverse dependency on either sui_patches.lua or sui_screen_engine.lua)
+-- reverse dependency on either infra/patches/ or sui_screen_engine.lua)
 -- lets both require it without a circular-require risk.
 --
 -- Deliberately resolves the plugin instance and Config LAZILY, inside the
@@ -53,24 +52,25 @@ local _dim = {}
 -- time: a Custom Screen instance can outlive the FileManager/ReaderUI
 -- object that was live when it was opened (e.g. the reader closes and a
 -- fresh FileManager+plugin instance is created while the Custom Screen is
--- still on screen), and unlike HS._instance, Custom Screen instances have
+-- still on screen), and unlike the Homescreen, Custom Screen instances have
 -- no equivalent "refresh _on_qa_tap after FM recreation" call sites
--- scattered through sui_patches.lua. Resolving fresh on every tap sidesteps
+-- scattered through infra/patches/. Resolving fresh on every tap sidesteps
 -- that staleness class entirely instead of requiring parity plumbing at
 -- every lifecycle event HS currently hooks.
 -- ---------------------------------------------------------------------------
 
 --- Resolve the currently-live SimpleUIPlugin instance, from either the
---- active FileManager (fm._simpleui_plugin, set in sui_patches.lua's
+--- active FileManager (fm._simpleui_plugin, set in infra/patches/sui_filemanager_patches.lua's
 --- patchFileManagerClass) or the active ReaderUI (readerui.simpleui, set at
---- plugin registration) — whichever is currently on screen.
-function M.getLivePlugin()
+--- plugin registration) — whichever is currently on screen. Returns
+--- `fallback` when neither has one.
+function M.getLivePlugin(fallback)
     local FM = package.loaded["apps/filemanager/filemanager"]
     local fm = FM and FM.instance
     if fm and fm._simpleui_plugin then return fm._simpleui_plugin end
     local RUI = package.loaded["apps/reader/readerui"]
     local rui = RUI and RUI.instance
-    return rui and rui.simpleui
+    return rui and rui.simpleui or fallback
 end
 
 --- Resolve whichever screen — the built-in Homescreen or a Custom Screen —
@@ -78,35 +78,34 @@ end
 --- if none is open).
 ---
 --- Single authority for "is some screen open right now": both
---- screens/sui_bottombar.lua's M.navigate() (deciding whether to close the
+--- infra/sui_router.lua's M.navigate() (deciding whether to close the
 --- open screen before an FM-opening Quick Action) and
 --- features/sui_quickactions.lua's _showBookmarkBrowserSourceDialog() (deciding
 --- whether to keep the open screen alive/restored around an async dialog)
 --- need exactly this lookup. Before this helper existed both call sites
---- duplicated the same ScreenEngine.liveScreenIds()[1] + getInstance() pair
+--- duplicated the same ScreenEngine.visibleScreenIds()[1] + alive() pair
 --- independently — centralised here so the "which screen is open" logic
 --- only has one place to get right (and one place to extend, e.g. if this
 --- ever needs to consider more than the first live id).
 ---
 --- At most one screen is normally live/topmost at a time, so the first id
---- from ScreenEngine.liveScreenIds() is the one currently on top.
+--- from ScreenEngine.visibleScreenIds() is the one currently on top.
 function M.getOpenScreen()
     local ok, ScreenEngine = pcall(require, "engines/sui_screen_engine")
     if not ok or not ScreenEngine then return nil, nil end
-    local id = ScreenEngine.liveScreenIds()[1]
+    local id = ScreenEngine.visibleScreenIds()[1]
     if not id then return nil, nil end
-    return id, ScreenEngine.getInstance(id)
+    return id, ScreenEngine.alive(id)
 end
 
 --- Standard Quick-Action-tap callback: resolves the live plugin at call
---- time and routes through its normal navigation entry point. Safe to hand
+--- time and routes through the single action entry point. Safe to hand
 --- to any screen (Homescreen or Custom Screen) as its on_qa_tap.
 function M.makeQaTap()
     return function(aid)
         local plugin = M.getLivePlugin()
         if not plugin then return end
-        local Config = require("infra/sui_config")
-        plugin:_navigate(aid, plugin.ui, Config.loadTabConfig(), false)
+        plugin:_activateAction(aid, plugin.ui)
     end
 end
 
@@ -123,9 +122,9 @@ end
 -- UNCONFIRMED HYPOTHESIS (bug #2 — duplicate navbar after rapid-fire rotations):
 -- Counter incremented on every genuine SetRotationMode event (mode ~=
 -- current_mode) received by ScreenWidget:onSetRotationMode. Serves as a
--- shared source of truth between sui_homescreen.lua and sui_patches.lua
+-- shared source of truth between engines/sui_screen_engine.lua and infra/patches/sui_filemanager_patches.lua
 -- (both require this module, so they share the same M table) so that the
--- setupLayout guard in sui_patches.lua knows a rotation happened
+-- setupLayout guard in infra/patches/sui_filemanager_patches.lua knows a rotation happened
 -- since the navbar was last wrapped, even when the W x H comparison
 -- isn't enough (rapid-fire rotations / repeated dimensions).
 -- Reversible: removing this block and the calls to bumpRotationGeneration /
@@ -135,7 +134,7 @@ local _rotation_generation = 0
 -- ---------------------------------------------------------------------------
 -- Shared layout constants — single source of truth for all desktop modules.
 --
--- Every module_*.lua and sui_homescreen.lua reads these instead of declaring
+-- Every sui_module_*.lua and the screen engine read these instead of declaring
 -- their own identical local copies. Values are computed once at load time
 -- via scaleBySize and stored as plain numbers — zero overhead at render time.
 --
@@ -230,7 +229,7 @@ function M.getLandscapeFactor()
 end
 
 --- Shared landscape-aware size multiplier for SUIWindow content built outside
---- sui_window.lua itself (e.g. sui_stats_windows.lua). Mirrors the SZ() helper
+--- sui_window.lua itself (e.g. the statistics windows). Mirrors the SZ() helper
 --- in sui_window.lua, but reads the factor live from getLandscapeFactor()
 --- instead of a value frozen at window-construction time — simpler for
 --- consumers that don't track a per-window scale, and equivalent in practice
@@ -320,6 +319,9 @@ end
 
 function M.invalidateDimCache()
     _dim = {}
+    -- A parked screen was laid out with the old dimensions.
+    local engine = package.loaded["engines/sui_screen_engine"]
+    if engine and engine.configChanged then engine.configChanged(nil) end
     local bb = package.loaded["screens/sui_bottombar"]
     if bb and bb.invalidateDimCache then bb.invalidateDimCache() end
     local tb = package.loaded["screens/sui_topbar"]
@@ -329,10 +331,10 @@ function M.invalidateDimCache()
     -- live screen (built-in Homescreen or a Custom Screen) has its own
     -- instance-level pool, so clear whichever screen(s) are actually open
     -- rather than assuming the Homescreen.
-    local hs = package.loaded["screens/sui_homescreen"]
-    if hs then
-        for _, id in ipairs(hs.liveScreenIds()) do
-            local inst = hs.getInstance(id)
+    local SE = package.loaded["engines/sui_screen_engine"]
+    if SE then
+        for _, id in ipairs(SE.visibleScreenIds()) do
+            local inst = SE.alive(id)
             if inst and inst._vspan_pool then
                 inst._vspan_pool = {}
             end
@@ -362,7 +364,7 @@ end
 -- immediately, so that FileManager gets a chance to run its own rotation
 -- handling first (see ScreenWidget:onSetRotationMode in
 -- engines/sui_screen_engine.lua). FileManager's patched setupLayout
--- (infra/sui_patches.lua) drains this list once it has rebuilt itself at the
+-- (infra/patches/sui_filemanager_patches.lua) drains this list once it has rebuilt itself at the
 -- new screen dimensions, and reopens each screen in turn.
 -- ---------------------------------------------------------------------------
 local _pending_rotation_reopen = {}
@@ -409,6 +411,17 @@ function M.fitToContentArea(target)
     target.height                 = M.getContentHeight()
     target.y                      = M.getContentTop()
     target._navbar_height_reduced = true
+end
+
+-- Sets the box a top-level window carrying the bars repaints and takes
+-- gestures in to the area above the bottom bar. Painting moves a window's
+-- dimen to the window origin, so the box starts at the top edge. The dimen is
+-- updated in place: widgets keep references to it as gesture ranges.
+function M.fitWindowDimen(widget)
+    local dimen = widget.dimen
+    if not dimen then return end
+    dimen.y = 0
+    dimen.h = Screen:getHeight() - _BB().TOTAL_H()
 end
 
 -- ---------------------------------------------------------------------------
@@ -564,10 +577,21 @@ function M.applyGesturePriorityHandleEvent(target)
     end
 end
 
-function M.unapplyGesturePriorityHandleEvent(target)
-    if not target or not target._simpleui_gesture_priority_applied then return end
-    target.handleEvent = nil
-    target._simpleui_gesture_priority_applied = nil
+-- ---------------------------------------------------------------------------
+-- Deferred work with an input read before it
+-- ---------------------------------------------------------------------------
+
+-- Runs fn(...) `delay` seconds after the current round of tasks and repaints
+-- ends. UIManager runs tasks scheduled during that round before it reads
+-- input, so scheduling only once the round's repaint is done leaves an input
+-- read before fn. `delay` must be above zero: a task due at once still runs
+-- within the round.
+function M.scheduleAfterRound(delay, fn, ...)
+    local UIManager = require("ui/uimanager")
+    local args = table.pack(...)
+    UIManager:nextTick(function()
+        UIManager:scheduleIn(delay, fn, table.unpack(args, 1, args.n))
+    end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -589,6 +613,26 @@ function M.getTopWindow()
     for i = #stack, 1, -1 do
         if not stack[i].widget.toast then return stack[i] end
     end
+end
+
+-- True when the window `widget` is painted: it sits at or above the topmost
+-- fullscreen window of the stack.
+function M.isUncovered(widget)
+    local stack = M.getWindowStack()
+    for i = #stack, 1, -1 do
+        local w = stack[i].widget
+        if w == widget then return true end
+        if w.covers_fullscreen then return false end
+    end
+    return false
+end
+
+-- True while a screensaver kept on screen after wakeup ("Postpone screen
+-- update") still covers everything. Its closing broadcasts OutOfScreenSaver.
+function M.isScreensaverShown()
+    local Screensaver = package.loaded["ui/screensaver"]
+    return require("device").screen_saver_mode and Screensaver ~= nil
+        and Screensaver.screensaver_widget ~= nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -713,15 +757,6 @@ local function _paintMasked(widget, mask, target_bb, x, y, w, h, fgcolor, custom
     end
     mask:invertRect(0, 0, w, h)
     target_bb:colorblitFromRGB32(mask, x, y, 0, 0, w, h, fgcolor)
-end
-
--- Frees the scratch buffers. They are re-allocated on demand.
-function M.releaseScratch()
-    if _scratch_depth > 0 then return end
-    for level, bb in pairs(_scratch) do
-        bb:free()
-        _scratch[level] = nil
-    end
 end
 
 function M.paintWithAlphaMask(widget, target_bb, x, y, w, h, fgcolor, custom_paint_fn)
@@ -955,11 +990,8 @@ end
 -- ---------------------------------------------------------------------------
 -- updateColoredText(wgt, txt, fg) — mutates a widget previously returned by
 -- makeColoredText() (or any plain TextWidget with a setText method) in place,
--- without rebuilding it. Same technique module_currently.lua's own local
--- _updateColoredText helper already used privately; promoted here so other
--- in-place "updateStats"-style refreshes (e.g. GridRenderer's row/grid
--- modules) can reuse it instead of duplicating the branching logic.
--- Purely additive: module_currently.lua's own private copy is untouched.
+-- without rebuilding it, for in-place "updateStats"-style refreshes (e.g.
+-- GridRenderer's row/grid modules).
 -- ---------------------------------------------------------------------------
 function M.updateColoredText(wgt, txt, fg)
     -- Note: fg is a Blitbuffer color (ffi cdata) when present. Its __eq
@@ -1222,6 +1254,56 @@ function M.makeAccentText(opts, fallback)
 end
 
 -- ---------------------------------------------------------------------------
+-- Rounded progress bar: a pill track (inside an optional border) with a pill
+-- fill of `fill_w` from the left, painted straight into the buffer.
+-- ---------------------------------------------------------------------------
+local _RoundedBar
+local function _roundedBar(w, h, fill_w, fg, track, border, border_color)
+    if not _RoundedBar then
+        local Widget  = require("ui/widget/widget")
+        local AAPaint = require("infra/sui_aa_paint")
+        -- Pill of pw x ph with exact semicircular ends, clipped to its first
+        -- clip_w columns: the ends get per-pixel coverage, the middle is a
+        -- plain rectangle.
+        local function pill(bb, x, y, pw, ph, color, clip_w)
+            if pw <= 0 or ph <= 0 then return end
+            local c   = (ph - 1) / 2
+            local cy  = y + c
+            local ax  = x + c
+            local bx  = math.max(ax, x + pw - 1 - c)
+            local cap = math.ceil(ph / 2)
+            local x1  = x + (clip_w or pw) - 1
+            local y1  = y + ph - 1
+            local right = math.max(x + cap, x + pw - cap)
+            AAPaint.strokeCapsule(bb, ax, cy, bx, cy, ph, color, x, y, math.min(x1, x + cap - 1), y1)
+            local mid_r = math.min(x1, right - 1)
+            if mid_r >= x + cap then
+                AAPaint.fillRect(bb, x + cap, y, mid_r - x - cap + 1, ph, color, 255)
+            end
+            if x1 >= right then
+                AAPaint.strokeCapsule(bb, ax, cy, bx, cy, ph, color, right, y, x1, y1)
+            end
+        end
+        _RoundedBar = Widget:extend{}
+        function _RoundedBar:paintTo(bb, x, y)
+            self.dimen.x, self.dimen.y = x, y
+            local bw, bh, b = self.dimen.w, self.dimen.h, self.border
+            local iw, ih = bw - 2 * b, bh - 2 * b
+            if b > 0 then pill(bb, x, y, bw, bh, self.border_color) end
+            pill(bb, x + b, y + b, iw, ih, self.track)
+            -- A fill narrower than the bar's height is cut by the track's left end.
+            if self.fill_w > 0 then
+                pill(bb, x + b, y + b, math.min(iw, math.max(self.fill_w, ih)), ih, self.fg, self.fill_w)
+            end
+        end
+    end
+    return _RoundedBar:new{
+        dimen = Geom():new{ w = w, h = h }, fill_w = fill_w, fg = fg, track = track,
+        border = border, border_color = border_color,
+    }
+end
+
+-- ---------------------------------------------------------------------------
 -- Shared Progress Bar
 -- ---------------------------------------------------------------------------
 function M.progressBar(w, pct, bar_h, fg_color, bg_color)
@@ -1231,7 +1313,19 @@ function M.progressBar(w, pct, bar_h, fg_color, bg_color)
 
     local bg = bg_color or SUIStyle.COLOR.track
     local fg = fg_color or SUIStyle.accent(SUIStyle.COLOR.gray)
-    
+
+    if SUISettings:isTrue("simpleui_style_progress_bar_rounded") then
+        local framed = style == "framed"
+        local border = framed and SUIStyle.BADGE_BORDER_SZ or 0
+        local track  = framed and SUIStyle.COLOR.surface or bg
+        -- Same contrast rule as the square framed bar below.
+        if framed and not Accent.contrastsWith(track, 100, fg) then
+            fg = SUIStyle.COLOR.text_primary
+        end
+        local fill_w = math.max(0, math.floor(math.max(0, w - 2 * border) * math.min(pct or 0, 1.0)))
+        return _roundedBar(w, bar_h, fill_w, fg, track, border, SUIStyle.COLOR.text_primary)
+    end
+
     if style == "framed" then
         local border = SUIStyle.BADGE_BORDER_SZ
         local border_color = SUIStyle.COLOR.text_primary
@@ -1526,7 +1620,5 @@ function M.applyPresetWithNotice(apply_fn, on_applied, sync_repaint)
     end)
     return true
 end
-
-Memory.onReset(M.releaseScratch)
 
 return M

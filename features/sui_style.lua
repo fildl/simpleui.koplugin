@@ -383,7 +383,7 @@ end
 -- ---------------------------------------------------------------------------
 -- When enabled, coloured icons keep their original colours in night mode
 -- instead of being inverted with the rest of the frame (see
--- sui_patches.patchIconNightColors). Monochrome icons are unaffected.
+-- sui_style_patches.patchIconNightColors). Monochrome icons are unaffected.
 
 local _ICON_NIGHT_COLORS_KEY = "simpleui_style_icons_night_colors"
 
@@ -403,8 +403,9 @@ end
 -- own slot: the cover is drawn coverShadowOffset() px smaller on each axis,
 -- so layouts keep their size. The shadow is on until a surface is switched off.
 
-M.SHADOW_LIBRARY = "library"   -- the Library grid
-M.SHADOW_MODULES = "modules"   -- the Home Screen modules
+M.SHADOW_LIBRARY      = "library"        -- the Library mosaic view
+M.SHADOW_LIBRARY_LIST = "library_list"   -- the Library list view
+M.SHADOW_MODULES      = "modules"        -- the Home Screen modules
 
 local _COVER_SHADOW_KEY_PREFIX = "simpleui_style_cover_shadow_"
 local _COVER_SHADOW_BASE       = math.max(2, Screen:scaleBySize(7))
@@ -928,9 +929,8 @@ end
 --- Iterates the live tab_item_table of a FileManager or ReaderMenu instance
 --- and resyncs every recognized tab's icon: the user's registered override
 --- when one exists, or the slot's native default otherwise. Also accepts a
---- raw tab_item_table. Always resyncing (rather than only touching tabs
---- with an override) also fixes resets: a tab that previously had a custom
---- icon correctly reverts to its native icon once the override is cleared.
+--- raw tab_item_table. Every tab is resynced, not only those with an
+--- override, so a tab whose override was cleared reverts to its native icon.
 function M.applyTabIcons(fm_or_table)
     local tab_table
     if type(fm_or_table) == "table" then
@@ -1214,7 +1214,7 @@ function M.sui_build_system_icons(plugin, ctx_menu, ctx)
                 if slot.group == group_id then
                     if not added_title then
                         rows[#rows + 1] = {
-                            text = group_name:upper(),
+                            text = Text.upper(group_name),
                             is_divider = true,
                             sui_build = function(ctx)
                                 return require("engines/sui_window").SectionLabel{
@@ -1358,7 +1358,7 @@ end
 --
 --  The Style ▸ Global Text Size setting (Config.getFontScalePct()) is NOT
 --  applied here. It patches ui/font.lua's Font:getFace() directly (see
---  sui_patches.lua patchFontGetFace), so it scales every KOReader UI text
+--  sui_style_patches.lua patchFontGetFace), so it scales every KOReader UI text
 --  size — native menus/dialogs AND SimpleUI's own FS_* widgets alike —
 --  from a single choke point. Baking it into FS_* here too would double
 --  the scale for every SimpleUI-drawn string.
@@ -1584,8 +1584,7 @@ M.PROGRESS_BAR_H = Screen:scaleBySize(8)
 -- GridRenderer.getBadgeScale). Baked in here, instead of into either
 -- badge-scale setting's default value, so the user-facing "100%" in both
 -- the Style "Size" and the Home Screen "Badge Size" spinners keeps
--- meaning "this control's own baseline" — the baseline itself is just 10%
--- smaller everywhere than it used to be. Not applied to module_collections.lua's
+-- meaning "this control's own baseline", 10% smaller everywhere. Not applied to sui_module_collections.lua's
 -- own count badge, which isn't part of this shared four-badge family.
 M.BADGE_SIZE_ADJUST = 0.9
 
@@ -1816,7 +1815,7 @@ function M.buildIconPreview(size, opts)
 
     if not content then
         content = TextWidget:new{
-            text    = opts.label and Text.cut(opts.label, 1):upper() or "?",
+            text    = opts.label and Text.cut(Text.upper(opts.label), 1) or "?",
             face    = M.letterFace(icon_size),
             fgcolor = M.COLOR.text_primary,
         }
@@ -1860,6 +1859,7 @@ M.ICON = {
     radio_on  = "\u{EB3D}",  -- radiobox-marked (circle, dotted)
     radio_off = "\u{EB3C}",  -- radiobox-blank (circle, empty)
     delete   = "\u{F014}",   -- trash / delete (NerdFonts)
+    book_actions = "\u{E8D8}", -- finished book actions (NerdFonts)
     edit     = "\u{F040}",   -- pencil / edit (NerdFonts)
     add      = "\u{E145}",   -- add / plus
     add_book = "\u{EB14}",   -- add book (NerdFonts)
@@ -1877,7 +1877,7 @@ M.ICON = {
 
     -- State / Content
     warning  = "\u{F071}",   -- nf-fa-warning (triangle)
-    goal     = "\u{E153}",   -- flag (reading goals)
+    goal     = "\u{F11D}",   -- nf-fa-flag_o (reading goals)
     clock    = "\u{E385}",
     page     = "\u{F40E}",
     book     = "\u{F401}",
@@ -1933,7 +1933,7 @@ M.ICON = {
     sort        = "\u{EBB9}",  -- sorted lines
     arrange     = "\u{E8DA}",  -- drag handle
     history     = "\u{E9D9}",  -- clock with arrow
-    random      = "\u{EB30}",  -- random
+    random      = "\u{E8CD}",  -- dice
 
     -- Windows
     close       = "\u{E855}",  -- cross
@@ -1963,6 +1963,7 @@ M.ICON = {
     bluetooth     = "\u{E7AE}",  -- bluetooth rune
     bluetooth_off = "\u{E7B1}",  -- crossed bluetooth rune
     brightness    = "\u{ECA7}",  -- sun
+    warmth        = "\u{E20A}",  -- thermometer
     disk          = "\u{E9C9}",  -- hard disk
     ram           = "\u{EA5A}",  -- memory chip
 }
@@ -2022,7 +2023,6 @@ end
 --
 -- Public API:
 --   M.applyUIFont()          — restore saved font (called from main.lua init)
---   M.restoreUIFont()        — undo applyUIFont (called on plugin teardown)
 --   M.makeFontMenuItems()    — returns sub_item_table for Style ▸ UI Font
 -- ---------------------------------------------------------------------------
 
@@ -2333,13 +2333,6 @@ local function _restoreFontmap()
     _saved_fontmap, _linked_bold = nil, {}
 end
 
---- Hands the UI font back to the system default and unregisters the bundled
---- family. Called on plugin teardown.
-function M.restoreUIFont()
-    _restoreFontmap()
-    SUIFonts.unregister()
-end
-
 -- Offers a restart so the new UI font applies everywhere.
 local function askFontRestart()
     local text = _("Restart to fully apply the UI font change.")
@@ -2622,7 +2615,8 @@ local function _filenameToKey(fname)
     local action_id = stem:match("^sui_action_(.+)$")
     if action_id then
         local internal_id = _ICON_ID_ALIAS[action_id] or action_id
-        if require("infra/sui_config").ACTION_BY_ID[internal_id] then
+        if require("infra/sui_config").ACTION_BY_ID[internal_id]
+            or require("features/sui_quickactions").isIconVariant(internal_id) then
             return "simpleui_action_" .. internal_id .. "_icon", "action"
         end
     end

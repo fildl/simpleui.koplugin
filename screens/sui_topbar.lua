@@ -1,4 +1,4 @@
--- topbar.lua — Simple UI
+-- sui_topbar.lua — Simple UI
 -- Status bar rendered at the top of the screen: clock, Wi-Fi, battery,
 -- brightness, disk usage and RAM. Supports left/right item placement.
 
@@ -25,6 +25,8 @@ local Backdrop    = require("infra/sui_backdrop")
 local SUIStyle    = require("features/sui_style")
 local Accent      = require("infra/sui_accent")
 local Bluetooth   = require("screens/sui_bluetooth")
+local Wifi        = require("infra/sui_wifi")
+local BatteryIcon = require("screens/sui_topbar_battery")
 
 local M = {}
 
@@ -43,7 +45,6 @@ end
 -- nil = not yet tested; true/false = result cached.
 -- ---------------------------------------------------------------------------
 local _hw_has_battery = nil
-local _hw_has_wifi    = nil
 
 local function hwHasBattery()
     if _hw_has_battery == nil then
@@ -51,14 +52,6 @@ local function hwHasBattery()
         _hw_has_battery = ok and v == true
     end
     return _hw_has_battery
-end
-
-local function hwHasWifi()
-    if _hw_has_wifi == nil then
-        local ok, v = pcall(function() return Device:hasWifiToggle() end)
-        _hw_has_wifi = ok and v == true
-    end
-    return _hw_has_wifi
 end
 
 -- True when the platform can report Bluetooth state.
@@ -157,9 +150,8 @@ function M.invalidateDimCache()
     _topbar_disk_text = nil
     _topbar_disk_time = 0
     -- Hardware capability flags are session-stable, but reset them here so that
-    -- a plugin teardown+re-enable cycle (or device state change) gets a fresh read.
+    -- a device state change gets a fresh read.
     _hw_has_battery = nil
-    _hw_has_wifi    = nil
     Bluetooth.reset()
 end
 
@@ -216,33 +208,20 @@ function M.getTopbarInfo()
             info.charging    = powerd:isCharging() == true
             local chd        = powerd:isCharged()
             info.battery_sym = SUIStyle.batteryIcon(cap, info.charging, chd)
+            info.battery_bolt = info.charging and not chd
             if Device:hasAuxBattery() and powerd:isAuxBatteryConnected() then
                 local aux_cap = powerd:getAuxCapacity()
                 if type(aux_cap) == "number" then
-                    info.aux_battery     = aux_cap
-                    info.aux_battery_sym = SUIStyle.batteryIcon(
-                        aux_cap, powerd:isAuxCharging(), powerd:isAuxCharged())
+                    local aux_charging, aux_charged = powerd:isAuxCharging(), powerd:isAuxCharged()
+                    info.aux_battery      = aux_cap
+                    info.aux_battery_sym  = SUIStyle.batteryIcon(aux_cap, aux_charging, aux_charged)
+                    info.aux_battery_bolt = aux_charging == true and not aux_charged
                 end
             end
         end)
     end
 
-    if hwHasWifi() then
-        -- Use optimistic state set immediately on toggle (same as bottom bar).
-        if Config.wifi_optimistic ~= nil then
-            info.wifi = Config.wifi_optimistic == true
-        else
-            local nm = Config.getNetworkMgr()
-            if nm then
-                local ok_w, wifi_on = pcall(function() return nm:isWifiOn() end)
-                info.wifi = ok_w and not not wifi_on or false
-            else
-                info.wifi = false
-            end
-        end
-    else
-        info.wifi = false
-    end
+    info.wifi = Wifi.isOn()
 
     -- Only read when the item is shown: some backends spawn a process.
     if (getTopbarConfigCached().side["bluetooth"] or "hidden") ~= "hidden"
@@ -274,6 +253,13 @@ function M.getTopbarInfo()
         else
             info.brightness_off = true  -- frontlight exists but is off
         end
+    end)
+
+    -- Warmth: native-scale value, shown only on devices with natural light.
+    pcall(function()
+        if not Device:hasNaturalLight() then return end
+        local pd = Device:getPowerDevice()
+        info.warmth = pd:toNativeWarmth(pd:frontlightWarmth())
     end)
 
     pcall(function()
@@ -329,8 +315,11 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Resolves what the bar shows right now into plain data:
---   zones  — visible items per zone, each { icon, label, nerd, max_w }
+--   zones  — visible items per zone, each { icon, label, nerd, max_w }, or
+--            { parts } for drawn batteries: a list of { battery = { level,
+--            charging, style } } and { text } entries
 --   labels — every label text, in build order (left, right, center)
+--   batteries — every drawn battery's charge level, in build order
 --   shape  — everything that determines the rendered layout except the label
 --            texts; two bars with the same shape differ only in their labels
 local function resolveBar()
@@ -346,7 +335,7 @@ local function resolveBar()
         wifi = function()
             if info.wifi then
                 return SUIStyle.icon("wifi"), nil, true
-            elseif hwHasWifi() then
+            elseif Wifi.isAvailable() then
                 if Config.getWifiHideWhenOff() then
                     return nil, nil             -- hide when off
                 end
@@ -362,15 +351,40 @@ local function resolveBar()
             if info.brightness then
                 return SUIStyle.icon("brightness"), " " .. info.brightness, true
             elseif info.brightness_off then
-                return SUIStyle.icon("brightness"), " Off", true
+                return SUIStyle.icon("brightness"), " " .. _("Off"), true
             end
             return nil, nil
         end,
+        warmth = function()
+            if type(info.warmth) ~= "number" then return nil, nil end
+            if info.brightness_off then
+                return SUIStyle.icon("warmth"), " " .. _("Off"), true
+            end
+            return SUIStyle.icon("warmth"), " " .. info.warmth, true
+        end,
         battery = function()
             if not info.battery then return nil, nil end
-            local label = info.battery .. "%"
+            local style   = Config.getTopbarBatteryStyle()
+            local percent = Config.getTopbarBatteryPercent()
+            if style ~= "glyph" then
+                -- Drawn batteries: charge inside each one ("number"), or
+                -- optionally as a label after it ("fill").
+                local parts = {}
+                local function add(level, bolt)
+                    level = math.floor(level)
+                    parts[#parts + 1] = { battery = { level = level, charging = bolt, style = style } }
+                    if style == "fill" and percent then parts[#parts + 1] = { text = " " .. level .. "%" } end
+                end
+                add(info.battery, info.battery_bolt)
+                if info.aux_battery then
+                    parts[#parts + 1] = { text = " +" }
+                    add(info.aux_battery, info.aux_battery_bolt)
+                end
+                return nil, nil, false, nil, parts
+            end
+            local label = percent and (info.battery .. "%") or ""
             if info.aux_battery then
-                label = label .. " +" .. (info.aux_battery_sym or "") .. info.aux_battery .. "%"
+                label = label .. " +" .. (info.aux_battery_sym or "") .. (percent and (info.aux_battery .. "%") or "")
             end
             return info.battery_sym, label, true
         end,
@@ -398,9 +412,11 @@ local function resolveBar()
         for _, key in ipairs(order) do
             local builder = item_builders[key]
             if builder and (tb_cfg.side[key] or "hidden") ~= "hidden" then
-                local icon, label, nerd, max_w = builder()
+                local icon, label, nerd, max_w, parts = builder()
                 if label == "" then label = nil end
-                if icon or label then
+                if parts then
+                    items[#items + 1] = { parts = parts }
+                elseif icon or label then
                     items[#items + 1] = { icon = icon, label = label, nerd = nerd, max_w = max_w }
                 end
             end
@@ -426,6 +442,7 @@ local function resolveBar()
         },
         show_swipe = (not center_has_items) and SUISettings:nilOrTrue("simpleui_topbar_swipe_indicator"),
         labels     = {},
+        batteries  = {},
     }
     bar.surface = _getBarSurface()
 
@@ -437,9 +454,24 @@ local function resolveBar()
     for _, zone in ipairs({ "left", "right", "center" }) do
         local parts = {}
         for i, item in ipairs(bar.zones[zone] or {}) do
-            parts[i] = table.concat({ item.icon or "", item.nerd and "n" or "t",
-                                      item.label and "L" or "-", item.max_w or "" }, "|")
-            if item.label then bar.labels[#bar.labels + 1] = item.label end
+            if item.parts then
+                -- Labels and charge levels change in place; the rest is shape.
+                local kinds = {}
+                for j, part in ipairs(item.parts) do
+                    if part.battery then
+                        kinds[j] = "B" .. part.battery.style .. (part.battery.charging and "+" or "")
+                        bar.batteries[#bar.batteries + 1] = part.battery.level
+                    else
+                        kinds[j] = "L"
+                        bar.labels[#bar.labels + 1] = part.text
+                    end
+                end
+                parts[i] = table.concat(kinds, ",")
+            else
+                parts[i] = table.concat({ item.icon or "", item.nerd and "n" or "t",
+                                          item.label and "L" or "-", item.max_w or "" }, "|")
+                if item.label then bar.labels[#bar.labels + 1] = item.label end
+            end
         end
         shapes[#shapes + 1] = table.concat(parts, ";")
     end
@@ -460,8 +492,20 @@ function M.buildTopbarWidget(bar)
     local icon_face = Font:getFace(SUIStyle.FACE_ICONS, M.TOPBAR_FS())
     local fg        = Backdrop.contentColors(bar.surface)
 
-    -- Label widgets in the order of bar.labels, kept for in-place updates.
-    local label_widgets = {}
+    -- Label and battery widgets in the order of bar.labels and bar.batteries,
+    -- kept for in-place updates.
+    local label_widgets, battery_widgets = {}, {}
+
+    local function addLabel(group, text, max_w)
+        local label = Core.trackDimen(TextWidget:new{
+            text      = text,
+            face      = face,
+            fgcolor   = fg,
+            max_width = max_w,
+        })
+        group[#group + 1] = label
+        label_widgets[#label_widgets + 1] = label
+    end
 
     local function buildSideGroup(items)
         local group = HorizontalGroup:new{}
@@ -478,15 +522,21 @@ function M.buildTopbarWidget(bar)
                     fgcolor = fg,
                 }
             end
-            if item.label then
-                local label = Core.trackDimen(TextWidget:new{
-                    text      = item.label,
-                    face      = face,
-                    fgcolor   = fg,
-                    max_width = item.max_w,
-                })
-                group[#group + 1] = label
-                label_widgets[#label_widgets + 1] = label
+            if item.label then addLabel(group, item.label, item.max_w) end
+            for _, part in ipairs(item.parts or {}) do
+                if part.battery then
+                    local battery = BatteryIcon:new{
+                        style    = part.battery.style,
+                        level    = part.battery.level,
+                        charging = part.battery.charging,
+                        face     = face,
+                        fgcolor  = fg,
+                    }
+                    group[#group + 1] = battery
+                    battery_widgets[#battery_widgets + 1] = battery
+                else
+                    addLabel(group, part.text)
+                end
             end
         end
         return group
@@ -535,7 +585,7 @@ function M.buildTopbarWidget(bar)
         background    = nil,
         row,
     }
-    root._sui_bar = { shape = bar.shape, labels = label_widgets }
+    root._sui_bar = { shape = bar.shape, labels = label_widgets, batteries = battery_widgets }
     local surface = bar.surface
     if surface.strength > 0 or surface.border_sz > 0 then
         local orig_paint = root.paintTo
@@ -562,7 +612,12 @@ local function patchLabels(topbar, bar)
     for i, widget in ipairs(built.labels) do
         updates[i] = { widget = widget, text = bar.labels[i] }
     end
-    return _getCore().setTextsInPlace(updates)
+    local changed = _getCore().setTextsInPlace(updates)
+    if not changed then return nil end
+    for i, widget in ipairs(built.batteries) do
+        if widget:setLevel(bar.batteries[i]) then changed[#changed + 1] = widget end
+    end
+    return changed
 end
 
 local function _showTopbarSettingsWindow(plugin)
@@ -595,8 +650,8 @@ end
 -- ---------------------------------------------------------------------------
 
 function M.registerTouchZones(plugin, fm_self)
-    if fm_self.unregisterTouchZones then
-        fm_self:unregisterTouchZones({
+    if fm_self.unRegisterTouchZones then
+        fm_self:unRegisterTouchZones({
             { id = "navbar_topbar_hold_start"    },
             { id = "navbar_topbar_hold_settings" },
             { id = "navbar_title_hold_start"     },
@@ -628,7 +683,7 @@ function M.registerTouchZones(plugin, fm_self)
                 if not SUISettings:nilOrTrue("simpleui_topbar_settings_on_hold") then
                     return true
                 end
-                _showTopbarSettingsWindow(plugin)
+                _showTopbarSettingsWindow(_getCore().getLivePlugin(plugin))
                 return true
             end,
         },
@@ -709,6 +764,9 @@ function M.refresh(plugin)
     local function refreshWidget(w)
         if not w or not w._navbar_container or seen[w] then return end
         seen[w] = true
+        -- Covered windows are not painted: their bars are updated without a
+        -- refresh and show the new texts once uncovered.
+        local visible = UI.isUncovered(w)
         local current = w._navbar_topbar
         local changed = patched[current]
         if changed == nil and current then
@@ -716,13 +774,14 @@ function M.refresh(plugin)
             patched[current] = changed
         end
         if changed then
-            UI.refreshBoxes(w, changed)
+            if visible then UI.refreshBoxes(w, changed) end
             return
         end
         new_topbar = new_topbar or M.buildTopbarWidget(bar)
         UI.replaceTopbar(w, new_topbar)
+        if not visible then return end
         -- Scope the e-ink refresh to the topbar's own region instead of the
-        -- whole screen (same convention as module_clock.lua's surgical clock
+        -- whole screen (same convention as sui_module_clock.lua's surgical clock
         -- tick and ScreenWidget:_refreshBookModSlot). The dimen is read
         -- lazily via the callback, after the paint pass has positioned
         -- new_topbar, so it reflects its real on-screen coordinates.

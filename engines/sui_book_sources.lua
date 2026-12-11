@@ -114,7 +114,7 @@ local _ = require("infra/sui_i18n").translate
 local GridRenderer = require("engines/sui_book_grid")
 local LibraryScan  = require("engines/sui_library_scan")
 local FilterState  = require("features/library/sui_filter_state")
-local SH           = require("modules/module_books_shared")
+local SH           = require("modules/sui_module_books_shared")
 
 local Sources = {}
 
@@ -234,7 +234,7 @@ end
 -- (a data layer that is also a grid module), so it is resolved lazily to keep
 -- this registry free of load-time dependencies on modules that bind to it.
 local function tbrModule()
-    return require("modules/module_tbr")
+    return require("modules/sui_module_tbr")
 end
 
 local function readCollection()
@@ -305,12 +305,14 @@ Sources.register{
 -- More candidates than any grid shows, to compensate for the finished books
 -- the filter drops.
 local NEW_BOOKS_CANDIDATES = 15
-local NEW_BOOKS_TTL        = 300  -- seconds between refreshes of the ranking
 
-local _new_books_cache = nil      -- { fps = { fp, ... }, time = os.time() }
+-- { list = <library scan ranked>, fps = { fp, ... } }; ranked again whenever
+-- the library scan changes.
+local _new_books_cache = nil
 
-local function scanNewestBooks()
-    local books = LibraryScan.getRaw(LibraryScan.resolveHomeDir())
+local function rankNewest(list)
+    local books = {}
+    for i = 1, #list do books[i] = list[i] end
     table.sort(books, function(a, b)
         if a.mtime ~= b.mtime then return a.mtime > b.mtime end
         return a.fp < b.fp
@@ -327,9 +329,9 @@ Sources.register{
     label = function() return _("New Books") end,
 
     getFileList = function()
-        local now = os.time()
-        if not _new_books_cache or now - _new_books_cache.time >= NEW_BOOKS_TTL then
-            _new_books_cache = { fps = scanNewestBooks(), time = now }
+        local list = LibraryScan.getRawShared(LibraryScan.resolveHomeDir())
+        if not (_new_books_cache and _new_books_cache.list == list) then
+            _new_books_cache = { list = list, fps = rankNewest(list) }
         end
         return _new_books_cache.fps
     end,
