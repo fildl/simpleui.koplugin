@@ -2,6 +2,13 @@
 
 Questo documento tiene traccia di tutti gli **Apple SF Symbols** utilizzati e utilizzabili all'interno di **SimpleUI (KOReader)**, con il rispettivo nome slot atteso per gli **Icon Pack**, la funzione nella UI e lo stato di completamento nel pack `applesymbols`.
 
+> **Stato attuale del pack `applesymbols`:**
+> * **Titlebar (Barra Superiore):** 7/7 (100%) ✅
+> * **Paginazione nativa:** 4/4 (100%) ✅
+> * **Statistiche & Reading Insights:** 8/8 (100%) ✅
+> * **Quick Actions (Barra Inferiore):** 16/19 (84%) ⏳
+> * **Touch Menu Tab Bar:** 1/9 (Avviata) ⏳
+
 ---
 
 ## 1. Quick Actions (Barra Inferiore / Bottombar)
@@ -20,13 +27,13 @@ Questo documento tiene traccia di tutti gli **Apple SF Symbols** utilizzati e ut
 | `shuffle` | `sui_action_random_document.svg` | Apri documento casuale | ✅ Presente | Frecce incrociate |
 | `bookmark.fill` | `sui_action_bookmark_browser.svg` | Gestore segnalibri | ✅ Presente | Segnalibro pieno |
 | `heart.fill` | `sui_action_favorites.svg` | Preferiti (*Favorites*) | ✅ Presente | Cuore pieno |
+| `magnifyingglass` | `sui_action_search_library.svg` | Cerca nella libreria | ✅ Presente | Lente di ingrandimento |
+| `person.2.fill` | `sui_action_browse_authors.svg` | Sfoglia per autore | ✅ Presente | Sfoglia autori |
+| `books.vertical.circle` | `sui_action_browse_series.svg` | Sfoglia per serie | ✅ Presente | Sfoglia serie |
+| `tag.fill` | `sui_action_browse_tags.svg` | Sfoglia per tag | ✅ Presente | Sfoglia tag |
 | `square.stack.3d.up.fill` | `sui_action_collections.svg` | Collezioni | ⏳ Da creare | Suggerito: `square.stack.3d.up.fill` o `folder.fill` |
-| `magnifyingglass` | `sui_action_search_library.svg` | Cerca nella libreria | ⏳ Da creare | Suggerito: `magnifyingglass` |
 | `sun.max.fill` | `sui_action_frontlight.svg` | Luminosità / Luce frontale | ⏳ Da creare | Suggerito: `sun.max.fill` |
 | `moon.fill` | `sui_action_night_mode.svg` | Modalità notte (inversione) | ⏳ Da creare | Suggerito: `moon.fill` o `circle.righthalf.filled` |
-| `person.2.fill` | `sui_action_browse_authors.svg` | Sfoglia per autore | ⏳ Da creare | Suggerito: `person.2.fill` |
-| `books.vertical.circle` | `sui_action_browse_series.svg` | Sfoglia per serie | ⏳ Da creare | Suggerito: `books.vertical.circle` |
-| `tag.fill` | `sui_action_browse_tags.svg` | Sfoglia per tag | ⏳ Da creare | Suggerito: `tag.fill` |
 
 ---
 
@@ -63,32 +70,31 @@ Tutte le icone della barra superiore sono attualmente complete nel tuo pack:
 
 Le schede superiori del menu nativo di KOReader (accessibili nel File Browser e durante la lettura):
 
-| SF Symbol Consigliato | Nome File Slot SimpleUI | Scheda Menu KOReader | Stato |
-| :--- | :--- | :--- | :---: |
-| `line.3.horizontal` | `sui_tab_main.svg` | Scheda Menu principale | ⏳ Opzionale |
-| `gearshape` | `sui_tab_setting.svg` | Scheda Impostazioni | ⏳ Opzionale |
-| `wrench.and.screwdriver` | `sui_tab_tools.svg` | Scheda Strumenti | ⏳ Opzionale |
-| `magnifyingglass` | `sui_tab_search.svg` | Scheda Ricerca | ⏳ Opzionale |
-| `slider.horizontal.3` | `sui_tab_fm_settings.svg` | Impostazioni File Browser | ⏳ Opzionale |
-| `list.bullet.indent` | `sui_tab_navigation.svg` | Navigazione Reader (Indice TOC) | ⏳ Opzionale |
-| `textformat.size` | `sui_tab_typeset.svg` | Impostazioni carattere/impaginazione Reader | ⏳ Opzionale |
-| `arrow.backward.to.line` | `sui_tab_filebrowser.svg` | Torna al File Browser dal Reader | ⏳ Opzionale |
-| `slider.horizontal.2.square.on.square` | `sui_tab_qs_panel.svg` | Scheda Quick Settings iniettata da SimpleUI | ⏳ Opzionale |
+| SF Symbol Consigliato | Nome File Slot SimpleUI | Scheda Menu KOReader | Stato | Note |
+| :--- | :--- | :--- | :---: | :--- |
+| `slider.vertical.3` | `sui_tab_main.svg` | Scheda Menu principale | ✅ Presente | Scelta utente: `slider.vertical.3` (preferita all'hamburger `line.3.horizontal`) |
+| `gearshape` | `sui_tab_setting.svg` | Scheda Impostazioni | ⏳ Opzionale | Ingranaggio classico |
+| `wrench.and.screwdriver` | `sui_tab_tools.svg` | Scheda Strumenti | ⏳ Opzionale | Chiave e cacciavite |
+| `magnifyingglass` | `sui_tab_search.svg` | Scheda Ricerca | ⏳ Opzionale | Lente di ingrandimento (duplicabile da `sui_search.svg`) |
+| `slider.horizontal.3` | `sui_tab_fm_settings.svg` | Impostazioni File Browser | ⏳ Opzionale | Solo File Browser |
+| `list.bullet.indent` | `sui_tab_navigation.svg` | Navigazione Reader (Indice TOC) | ⏳ Opzionale | Solo Reader |
+| `textformat.size` | `sui_tab_typeset.svg` | Impostazioni carattere/impaginazione Reader | ⏳ Opzionale | Solo Reader (le due "A") |
+| `arrow.backward.to.line` | `sui_tab_filebrowser.svg` | Torna al File Browser dal Reader | ⏳ Opzionale | Solo Reader |
+| `slider.horizontal.2.square.on.square` | `sui_tab_qs_panel.svg` | Scheda Quick Settings iniettata da SimpleUI | ⏳ Opzionale | Centro di Controllo |
 
 ---
 
-## 5. Icone Interne Statistiche & Insights (Glifi Font di Sistema)
+## 5. Icone Statistiche & Reading Insights (Slot `sui_stat_*`)
 
-Queste icone sono renderizzate internamente tramite caratteri tipografici (`nerdfonts/symbols.ttf`) e non tramite SVG dell'Icon Pack. Vengono mostrate nelle card del modulo **Reading Stats** (Home) e nelle finestre **Reading Insights** e **Streak**:
+Queste icone supportano la sostituzione diretta tramite file `.svg` negli **Icon Pack** (o tramite mapping in `pack.lua`). Vengono usate nei badge delle sezioni di **Reading Insights**, nella finestra **Streak** (titolo, serie e calendario) e nelle card di **Reading Stats** sulla Home Screen:
 
-| Icona UI | Nome Chiave SimpleUI | Codepoint Font KOReader | Dove Compare | SF Symbol Corrispondente |
-| :--- | :--- | :---: | :--- | :--- |
-| **Orologio** | `clock` | `\u{E385}` | Tempi di lettura (*Oggi, Settimana, Mese, Anno, Medie, Sessione più lunga*) | `clock` / `clock.fill` |
-| **Documento** | `page` | `\u{F40E}` | Pagine lette (*Oggi, Settimana, Mese, Anno, Medie, Totale pagine*) | `doc.text` / `doc.plaintext` |
-| **Coppa** | `trophy` | `\u{EC3B}` | Miglior serie di lettura consecutiva (*Best streak*) | `trophy` / `trophy.fill` |
-| **Fiamma** | `streak` | `\u{F490}` | Serie di lettura attuale (*Current streak*) e titolo finestra Streak | `flame` / `flame.fill` |
-| **Grafico / Plot** | `chart` | `\u{E829}` | Intestazione Reading Insights, grafici *Questa settimana* e *Mese per mese* | `chart.bar.xaxis` / `chart.xyaxis.line` |
-| **Calendario** | `calendar_select` | `\u{ED77}` | Riquadri attività, giorni letti, mese per giorno | `calendar` |
-| **Libro** | `book` | `\u{F401}` | Libri completati (*Books finished*) | `book.closed` |
-| **Bandiera** | `goal` | `\u{E153}` | Obiettivi di lettura (*Reading Goals*) | `flag` / `target` |
-| **Fiocco di neve** | `freeze` | `\u{F2DC}` | Serie congelata (*Freeze streak*) | `snowflake` |
+| SF Symbol Apple | Nome File Slot SimpleUI | Descrizione / Dove Compare | Stato in `applesymbols` | Glifo Fallback |
+| :--- | :--- | :--- | :---: | :---: |
+| `flame.fill` | `sui_stat_streak.svg` | Serie di lettura attuale (*Current streak*), titolo finestra Streak | ✅ Presente | `\u{F490}` |
+| `trophy.fill` | `sui_stat_trophy.svg` | Miglior serie di lettura (*Best streak*) | ✅ Presente | `\u{EC3B}` |
+| `clock.fill` | `sui_stat_clock.svg` | Tempi di lettura (*Oggi, Settimana, Mese, Anno, Medie, Sessione*) | ✅ Presente | `\u{E385}` |
+| `doc.text` / `doc.plaintext` | `sui_stat_page.svg` | Pagine lette (*Oggi, Settimana, Mese, Anno, Medie, Totale*) | ✅ Presente | `\u{F40E}` |
+| `chart.bar.xaxis` | `sui_stat_chart.svg` | Grafico Reading Insights, grafici *Questa settimana* e *Mese per mese* | ✅ Presente | `\u{E829}` |
+| `calendar` | `sui_stat_calendar.svg` | Riquadri attività, giorni letti, mese per giorno | ✅ Presente | `\u{ED77}` |
+| `snowflake` | `sui_stat_freeze.svg` | Serie congelata (*Freeze streak*) | ✅ Presente | `\u{F2DC}` |
+| `book.closed` | `sui_stat_book.svg` | Libri completati (*Books finished*) | ✅ Presente | `\u{F401}` |

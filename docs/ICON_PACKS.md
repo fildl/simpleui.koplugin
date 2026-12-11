@@ -92,6 +92,19 @@ Every file in the pack root must be an `.svg` or `.png`. The filename (without e
 | `sui_qa_system.svg` | Default Quick Action icon (System) |
 | `sui_qa_group.svg` | Default Quick Action icon (Group) |
 
+**Statistics & Reading Insights icons** (prefix `sui_stat_`)
+
+| Filename | Description |
+|----------|-------------|
+| `sui_stat_streak.svg` | Streak (Flame) — in Reading Insights, Streak window and Homescreen |
+| `sui_stat_trophy.svg` | Trophy — Best streak in Reading Insights and Streak window |
+| `sui_stat_clock.svg` | Reading time (Clock) — Reading Insights and Detailed stats |
+| `sui_stat_page.svg` | Pages read (Document) — Reading Insights and Detailed stats |
+| `sui_stat_chart.svg` | Insights chart — Bar chart in Reading Insights and monthly stats |
+| `sui_stat_calendar.svg` | Calendar activity — Activity and day-of-week breakdown |
+| `sui_stat_freeze.svg` | Freeze streak — Snowflake for spent freeze days |
+| `sui_stat_book.svg` | Finished books — Book count in Reading Insights |
+
 **Touch menu tab bar** (native KOReader tabs + the SimpleUI-injected Quick Settings tab)
 
 | Filename | Description |

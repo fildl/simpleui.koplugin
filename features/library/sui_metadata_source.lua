@@ -217,7 +217,7 @@ local function readDocYear(filepath)
             local reader = Archiver.Reader:new()
             local ok_open = pcall(function() return reader:open(target) end)
             if ok_open and reader then
-                pcall(function()
+                local ok_iter, err_iter = pcall(function()
                     for entry in reader:iterate() do
                         if entry.mode == "file" and entry.path:lower():match("%.opf$") then
                             local content = reader:extractToMemory(entry.path)
@@ -228,6 +228,10 @@ local function readDocYear(filepath)
                         end
                     end
                 end)
+                if not ok_iter then
+                    local logger = require("logger")
+                    logger.warn("simpleui: damaged or unreadable epub archive:", target, tostring(err_iter))
+                end
                 pcall(function() reader:close() end)
             end
         end

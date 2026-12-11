@@ -2180,16 +2180,35 @@ function SUIWindow.TitleRow(opts)
     local text_w = opts.width
 
     if opts.icon then
-        local gap   = SZ(Screen:scaleBySize(12))
-        local glyph = TextWidget:new{
-            text    = SUIStyle.icon(opts.icon),
-            face    = SUIStyle.glyphFace(SZ(Screen:scaleBySize(26))),
-            fgcolor = _clrPrimary(),
-            padding = 0,
-        }
-        row[#row + 1] = glyph
+        local gap = SZ(Screen:scaleBySize(12))
+        local sz = SZ(Screen:scaleBySize(26))
+        local icon_w
+        local stat_slot = opts.icon == "calendar_select" and "sui_stat_calendar" or ("sui_stat_" .. opts.icon)
+        local override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. opts.icon) or SUIStyle.getIcon(opts.icon))
+        if override then
+            local safe_file = SUIStyle.safeIconPath and SUIStyle.safeIconPath(override, nil) or override
+            local ImageWidget = require("ui/widget/imagewidget")
+            local inner = ImageWidget:new{
+                file = safe_file,
+                width = sz,
+                height = sz,
+                is_icon = true,
+                alpha = true,
+                original_in_nightmode = true,
+            }
+            local UI = require("infra/sui_core")
+            icon_w = UI.makeAlphaMaskWidget(inner, _clrPrimary(), Geom:new{ w = sz, h = sz })
+        else
+            icon_w = TextWidget:new{
+                text    = SUIStyle.icon(opts.icon),
+                face    = SUIStyle.glyphFace(sz),
+                fgcolor = _clrPrimary(),
+                padding = 0,
+            }
+        end
+        row[#row + 1] = icon_w
         row[#row + 1] = HorizontalSpan:new{ width = gap }
-        text_w = text_w - glyph:getSize().w - gap
+        text_w = text_w - icon_w:getSize().w - gap
     end
 
     row[#row + 1] = TextWidget:new{

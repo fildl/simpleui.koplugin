@@ -753,11 +753,28 @@ end
 local _STREAK_ICON_GAP = 6                   -- pixels between icon and number
 
 local function makeStreakValWidget(val_str, d, clr_blk, clr_icon, max_w)
-    local icon = UI.makeColoredText{
-        text    = SUIStyle.icon("streak"),
-        face    = d.face_icon,
-        fgcolor = clr_icon or SUIStyle.COLOR.gray_strong,
-    }
+    local override = SUIStyle.getIcon and SUIStyle.getIcon("sui_stat_streak")
+    local icon
+    if override then
+        local safe_file = SUIStyle.safeIconPath and SUIStyle.safeIconPath(override, nil) or override
+        local sz = math.floor(d.face_icon.size or (d.val_fs * 0.85))
+        local ImageWidget = require("ui/widget/imagewidget")
+        local inner = ImageWidget:new{
+            file = safe_file,
+            width = sz,
+            height = sz,
+            is_icon = true,
+            alpha = true,
+            original_in_nightmode = true,
+        }
+        icon = UI.makeAlphaMaskWidget(inner, clr_icon or SUIStyle.COLOR.gray_strong, Geom:new{ w = sz, h = sz })
+    else
+        icon = UI.makeColoredText{
+            text    = SUIStyle.icon("streak"),
+            face    = d.face_icon,
+            fgcolor = clr_icon or SUIStyle.COLOR.gray_strong,
+        }
+    end
     return HorizontalGroup:new{ align = "center",
         icon,
         HorizontalSpan:new{ width = _STREAK_ICON_GAP },
@@ -987,12 +1004,30 @@ local function _buildDetailedInner(stat_id, stats, d, clr_blk, clr_sub, card_w, 
             HorizontalSpan:new{ width = inner_w - title:getSize().w - d.icon_d },
             CenterContainer:new{
                 dimen = Geom:new{ w = d.icon_d, h = d.icon_d },
-                UI.makeColoredText{
-                    text    = SUIStyle.icon(entry.icon),
-                    face    = SUIStyle.glyphFace(math.floor(d.icon_d * _DETAIL_GLYPH_PCT)),
-                    fgcolor = clr_head,
-                    padding = 0,
-                },
+                (function()
+                    local stat_slot = entry.icon == "calendar_select" and "sui_stat_calendar" or ("sui_stat_" .. (entry.icon or ""))
+                    local stat_override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. (entry.icon or "")) or SUIStyle.getIcon(entry.icon or ""))
+                    if stat_override then
+                        local safe_file = SUIStyle.safeIconPath and SUIStyle.safeIconPath(stat_override, nil) or stat_override
+                        local ImageWidget = require("ui/widget/imagewidget")
+                        local sz = math.floor(d.icon_d * _DETAIL_GLYPH_PCT)
+                        local inner = ImageWidget:new{
+                            file = safe_file,
+                            width = sz,
+                            height = sz,
+                            is_icon = true,
+                            alpha = true,
+                            original_in_nightmode = true,
+                        }
+                        return UI.makeAlphaMaskWidget(inner, clr_head, Geom:new{ w = d.icon_d, h = d.icon_d })
+                    end
+                    return UI.makeColoredText{
+                        text    = SUIStyle.icon(entry.icon),
+                        face    = SUIStyle.glyphFace(math.floor(d.icon_d * _DETAIL_GLYPH_PCT)),
+                        fgcolor = clr_head,
+                        padding = 0,
+                    }
+                end)(),
             },
         }
     end

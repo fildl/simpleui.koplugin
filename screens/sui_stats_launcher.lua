@@ -52,7 +52,7 @@ function Launcher.open(id, opts)
     local window = assert(STATS_WINDOWS[id], "unknown statistics window: " .. tostring(id))
     local notice = window.notice ~= false and showLoadingNotice() or nil
 
-    if package.loaded[window.module] == false then
+    if type(package.loaded[window.module]) ~= "table" then
         package.loaded[window.module] = nil
     end
 

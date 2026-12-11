@@ -233,6 +233,55 @@ M.SLOTS = {
         default_ko = "icons/group.svg",
         default_icon = "nerd:E73A",  -- 3x3 grid, same as SUIStyle.ICON.group
     },
+    -- ── Statistics & Reading Insights icons ──────────────────────────────
+    {
+        id        = "sui_stat_streak",
+        label     = function() return _("Stat: Streak (Flame)") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:F490",
+    },
+    {
+        id        = "sui_stat_trophy",
+        label     = function() return _("Stat: Trophy (Best Streak)") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:EC3B",
+    },
+    {
+        id        = "sui_stat_clock",
+        label     = function() return _("Stat: Reading Time (Clock)") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:E385",
+    },
+    {
+        id        = "sui_stat_page",
+        label     = function() return _("Stat: Pages Read") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:F40E",
+    },
+    {
+        id        = "sui_stat_chart",
+        label     = function() return _("Stat: Insights Chart") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:E829",
+    },
+    {
+        id        = "sui_stat_calendar",
+        label     = function() return _("Stat: Calendar Activity") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:ED77",
+    },
+    {
+        id        = "sui_stat_freeze",
+        label     = function() return _("Stat: Freeze Streak") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:F2DC",
+    },
+    {
+        id        = "sui_stat_book",
+        label     = function() return _("Stat: Finished Books") end,
+        group     = "sui_stat_icons",
+        default_icon = "nerd:F401",
+    },
     -- ── Touch menu tab bar ───────────────────────────────────────────────
     -- Overrides the icons shown on the native KOReader touch-menu tabs
     -- (FileManager + Reader), plus the SimpleUI-injected Quick Settings tab.
@@ -1058,6 +1107,9 @@ function M.makeMenuItems(plugin)
             if plugin then plugin:_rebuildAllNavbars() end
             local ok_se, ScreenEngine = pcall(require, "engines/sui_screen_engine")
             if ok_se and ScreenEngine then ScreenEngine.refreshAllLiveImmediate(false) end
+        elseif group == "sui_stat_icons" then
+            local ok_se, ScreenEngine = pcall(require, "engines/sui_screen_engine")
+            if ok_se and ScreenEngine then ScreenEngine.refreshAllLiveImmediate(false) end
         elseif group == "sui_tabbar_icons" then
             M.refreshLiveTabBars()
         end
@@ -1145,6 +1197,7 @@ function M.makeMenuItems(plugin)
     _addGroupRows("sui_pager_icons")
     _addGroupRows("sui_navpager_icons")
     _addGroupRows("sui_qs_icons")
+    _addGroupRows("sui_stat_icons")
     _addGroupRows("sui_tabbar_icons")
 
     return items
@@ -1258,6 +1311,7 @@ function M.sui_build_system_icons(plugin, ctx_menu, ctx)
         addGroup("sui_pager_icons", _("Pagination Bar"))
         addGroup("sui_navpager_icons", _("Navpager"))
         addGroup("sui_qs_icons", _("Quick Settings"))
+        addGroup("sui_stat_icons", _("Statistics & Insights"))
         addGroup("sui_tabbar_icons", _("Tab Bar"))
         return rows
     end
