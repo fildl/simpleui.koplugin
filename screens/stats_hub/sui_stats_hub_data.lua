@@ -231,6 +231,202 @@ function Data.getSummary(period)
 end
 
 -- ---------------------------------------------------------------------------
+-- Step 2: Cumulative Pages series (for area chart + optional previous-year comparison)
+-- ---------------------------------------------------------------------------
+
+local function _isLeapYear(y)
+    return (y % 4 == 0 and y % 100 ~= 0) or (y % 400 == 0)
+end
+
+local function _daysInYear(y)
+    return _isLeapYear(y) and 366 or 365
+end
+
+-- 1-based day-of-year for a "YYYY-MM-DD" string.
+local function _dayOfYear(day_str)
+    local ts = _dayToNoon(day_str)
+    if not ts then return nil end
+    return tonumber(os.date("%j", ts))
+end
+
+-- Downsamples a 1-based cumulative array `cum[1..upto]` mapped onto [1..total_slots]
+-- into at most `max_pts` { t, v } points (t in [0, 1]), always preserving endpoints.
+local function _sampleCumulative(cum, upto, total_slots, max_pts)
+    local pts = {}
+    if upto <= 0 then return pts end
+    local denom = math.max(1, total_slots - 1)
+    if upto <= max_pts then
+        for d = 1, upto do
+            pts[#pts + 1] = { t = (d - 1) / denom, v = cum[d] }
+        end
+        return pts
+    end
+    local step = (upto - 1) / (max_pts - 1)
+    local last_d = 0
+    for i = 0, max_pts - 1 do
+        local d = (i == max_pts - 1) and upto or math.floor(1 + i * step + 0.5)
+        if d > last_d then
+            pts[#pts + 1] = { t = (d - 1) / denom, v = cum[d] }
+            last_d = d
+        end
+    end
+    return pts
+end
+
+-- Builds daily cumulative pages for a single year `y` up to `upto_day`.
+local function _buildYearCumulative(ledger, y, upto_day)
+    local total_days = _daysInYear(y)
+    local upto = math.min(upto_day or total_days, total_days)
+    local daily = {}
+    for d = 1, upto do daily[d] = 0 end
+
+    local prefix = string.format("%04d-", y)
+    for _, e in ipairs(ledger.list) do
+        if e.day:sub(1, 5) == prefix then
+            local doy = _dayOfYear(e.day)
+            if doy and doy >= 1 and doy <= upto then
+                daily[doy] = daily[doy] + (e.pages or 0)
+            end
+        end
+    end
+
+    local cum = {}
+    local running = 0
+    for d = 1, upto do
+        running = running + daily[d]
+        cum[d] = running
+    end
+    return cum, upto, total_days, running
+end
+
+--- Returns data for the Cumulative Pages area chart for `period` ("all" or year):
+---   primary_label   string ("2026" | "All Time")
+---   primary_pts     { { t = 0..1, v = number }, ... }
+---   primary_total   number
+---   compare_label   string|nil ("2025")
+---   compare_pts     { { t = 0..1, v = number }, ... } | nil
+---   compare_total   number|nil
+---   compare_same_day number|nil  -- previous year's cumulative value at the same day
+---   x_ticks         { { t = 0..1, label = string }, ... }
+---   calendar_days   number
+function Data.getCumulativePages(period)
+    local key = "cum_pages_" .. tostring(period)
+    if _cache[key] then return _cache[key] end
+
+    local ledger = _getLedger()
+    if not ledger or #ledger.list == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local summary      = Data.getSummary(period)
+    local today_str    = os.date("%Y-%m-%d")
+    local current_year = tonumber(os.date("%Y"))
+    local months_short = DateNames.monthShort()
+    local MAX_PTS      = 96
+
+    local res
+    if period == "all" then
+        local first_day = ledger.list[1].day
+        local last_day  = ledger.list[#ledger.list].day
+        if today_str > last_day then last_day = today_str end
+
+        local first_ts = _dayToNoon(first_day)
+        local span     = _inclusiveDays(first_day, last_day)
+        if not first_ts or span < 2 then
+            _cache[key] = false
+            return nil
+        end
+
+        local daily = {}
+        for d = 1, span do daily[d] = 0 end
+        for _, e in ipairs(ledger.list) do
+            local idx = _inclusiveDays(first_day, e.day)
+            if idx >= 1 and idx <= span then
+                daily[idx] = daily[idx] + (e.pages or 0)
+            end
+        end
+
+        local cum, running = {}, 0
+        for d = 1, span do
+            running = running + daily[d]
+            cum[d] = running
+        end
+
+        if running <= 0 then
+            _cache[key] = false
+            return nil
+        end
+
+        -- 4 evenly spaced date labels along the All Time span.
+        local x_ticks = {}
+        local tick_count = 4
+        local multi_year = (span > 900)
+        for i = 0, tick_count - 1 do
+            local t  = i / (tick_count - 1)
+            local ts = first_ts + math.floor(t * (span - 1) + 0.5) * 86400
+            local dt = os.date("*t", ts)
+            local lbl = multi_year
+                and tostring(dt.year)
+                or string.format("%s '%02d", months_short[dt.month], dt.year % 100)
+            x_ticks[#x_ticks + 1] = { t = t, label = lbl }
+        end
+
+        res = {
+            primary_label = _("All Time"),
+            primary_pts   = _sampleCumulative(cum, span, span, MAX_PTS),
+            primary_total = running,
+            x_ticks       = x_ticks,
+            calendar_days = summary.calendar_days,
+        }
+    else
+        local y = tonumber(period) or current_year
+        local upto_day = (y == current_year) and (_dayOfYear(today_str) or _daysInYear(y)) or _daysInYear(y)
+        local cum, upto, total_days, total = _buildYearCumulative(ledger, y, upto_day)
+
+        -- Also check previous year for dashed comparison line.
+        local prev_y = y - 1
+        local prev_cum, prev_upto, prev_total_days, prev_total = _buildYearCumulative(ledger, prev_y, _daysInYear(prev_y))
+        local has_compare = prev_total > 0
+
+        if total <= 0 and not has_compare then
+            _cache[key] = false
+            return nil
+        end
+
+        local x_ticks = {}
+        local denom = math.max(1, total_days - 1)
+        for _, m in ipairs({ 1, 3, 5, 7, 9, 11 }) do
+            local doy = _dayOfYear(string.format("%04d-%02d-01", y, m))
+            if doy then
+                x_ticks[#x_ticks + 1] = { t = (doy - 1) / denom, label = months_short[m] }
+            end
+        end
+
+        local compare_same_day = nil
+        if has_compare then
+            local cmp_idx = math.min(upto, prev_upto)
+            compare_same_day = prev_cum[cmp_idx] or 0
+        end
+
+        res = {
+            primary_label    = tostring(y),
+            primary_pts      = _sampleCumulative(cum, upto, total_days, MAX_PTS),
+            primary_total    = total,
+            compare_label    = has_compare and tostring(prev_y) or nil,
+            compare_pts      = has_compare and _sampleCumulative(prev_cum, prev_upto, prev_total_days, MAX_PTS) or nil,
+            compare_total    = has_compare and prev_total or nil,
+            compare_same_day = compare_same_day,
+            x_ticks          = x_ticks,
+            calendar_days    = summary.calendar_days,
+        }
+    end
+
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
 -- Formatting helpers
 -- ---------------------------------------------------------------------------
 

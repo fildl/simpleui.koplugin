@@ -18,6 +18,7 @@ local _         = require("infra/sui_i18n").translate
 local N_        = require("infra/sui_i18n").ngettext
 local Config    = require("infra/sui_config")
 local Frames    = require("screens/insights/sui_insights_frames")
+local HubCharts = require("screens/stats_hub/sui_stats_hub_charts")
 local SUIStyle  = require("features/sui_style")
 local TabStrip  = require("engines/sui_tab_strip")
 local UI        = require("infra/sui_core")
@@ -169,10 +170,97 @@ function M.show(opts)
         }
     end
 
-    local function buildOverview(ctx, card_w, SZ)
-        local categories = {}
-        local function addCategory(title, children)
-            categories[#categories + 1] = { title = title, children = children }
+    local function buildCumulativePagesCard(ctx, card_w, avail_h, SZ)
+        local cum = Data.getCumulativePages(selected_period)
+        if not cum then return nil end
+
+        local content_w = Frames.contentWidth(ctx.inner_w, SZ)
+        local chart_h   = math.max(
+            SZ(Screen:scaleBySize(140)),
+            math.min(SZ(Screen:scaleBySize(210)), math.floor(avail_h * 0.44))
+        )
+        local ink       = SUIStyle.accent(SUIStyle.COLOR.text_primary)
+        local cmp_ink   = SUIStyle.shade(ink, 0.55)
+
+        local chart = HubCharts.areaChart{
+            w             = content_w,
+            h             = chart_h,
+            SZ            = SZ,
+            primary_pts   = cum.primary_pts,
+            compare_pts   = cum.compare_pts,
+            x_ticks       = cum.x_ticks,
+            color         = ink,
+            compare_color = cmp_ink,
+        }
+
+        local face_cap = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local avg_pages = (cum.calendar_days and cum.calendar_days > 0)
+            and math.floor(cum.primary_total / cum.calendar_days + 0.5)
+            or 0
+
+        local main_caption = string.format(_("%s pages · %s/day"),
+            Data.fmtCount(cum.primary_total), Data.fmtCount(avg_pages))
+
+        local body = VerticalGroup:new{
+            align = "left",
+            chart,
+            VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
+        }
+
+        if cum.compare_label then
+            body[#body + 1] = HubCharts.seriesLegend{
+                SZ            = SZ,
+                primary_label = cum.primary_label,
+                compare_label = cum.compare_label,
+                color         = ink,
+                compare_color = cmp_ink,
+            }
+            body[#body + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(6)) }
+        end
+
+        body[#body + 1] = UI.makeColoredText{
+            text                   = main_caption,
+            face                   = face_cap,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = content_w,
+            truncate_with_ellipsis = true,
+        }
+
+        if cum.compare_label and cum.compare_total and cum.compare_total > 0 then
+            local cmp_text
+            if cum.compare_same_day and cum.compare_same_day > 0 then
+                local delta = math.floor(((cum.primary_total - cum.compare_same_day) / cum.compare_same_day) * 100 + 0.5)
+                local sign  = delta == 0 and "0%" or string.format("%+d%%", delta)
+                cmp_text = string.format(_("vs %s: %s (%s)"),
+                    cum.compare_label, sign, Data.fmtCount(cum.compare_same_day))
+            else
+                cmp_text = string.format(_("%s: %s pages"),
+                    cum.compare_label, Data.fmtCount(cum.compare_total))
+            end
+            body[#body + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(2)) }
+            body[#body + 1] = UI.makeColoredText{
+                text                   = cmp_text,
+                face                   = face_cap,
+                fgcolor                = UI.CLR_TEXT_SUB,
+                max_width              = content_w,
+                truncate_with_ellipsis = true,
+            }
+        end
+
+        return Frames.card{
+            w       = card_w,
+            SZ      = SZ,
+            title   = _("Cumulative Pages"),
+            icon    = "chart",
+            content = body,
+        }
+    end
+
+    local function buildOverviewBlocks(ctx, inner_w, card_w, avail_h, SZ)
+        local page1_cats = {}
+        local function addP1(title, children)
+            page1_cats[#page1_cats + 1] = { title = title, children = children }
         end
         local function tiles(list)
             return Frames.tiles{ w = card_w, SZ = SZ, items = list }
@@ -183,7 +271,7 @@ function M.show(opts)
 
         if is_all_time or is_current_year then
             local today = Data.getToday()
-            addCategory(_("Today"), {
+            addP1(_("Today"), {
                 tiles{
                     { icon = "clock", label = _("Total time"), value = Data.fmtDuration(today.seconds) },
                     { icon = "page",  label = _("Pages read"), value = Data.fmtCount(today.pages) },
@@ -195,7 +283,7 @@ function M.show(opts)
         local period_title = is_all_time and _("All Time Summary")
             or string.format(_("%d Summary"), selected_period)
 
-        addCategory(period_title, {
+        addP1(period_title, {
             tiles{
                 { icon = "clock", label = _("Total time"), value = Data.fmtDuration(summary.total_secs) },
                 { icon = "page",  label = _("Pages read"), value = Data.fmtCount(summary.total_pages) },
@@ -221,7 +309,38 @@ function M.show(opts)
             },
         })
 
-        return categories
+        local blocks = Frames.flow{
+            inner_w    = inner_w,
+            SZ         = SZ,
+            max_h      = avail_h,
+            categories = page1_cats,
+        }
+
+        -- Page 2+: Overview charts (dedicated charts section).
+        local chart_children = {}
+        local cum_card = buildCumulativePagesCard(ctx, card_w, avail_h, SZ)
+        if cum_card then
+            chart_children[#chart_children + 1] = cum_card
+        end
+
+        if #chart_children > 0 then
+            local chart_blocks = Frames.flow{
+                inner_w    = inner_w,
+                SZ         = SZ,
+                max_h      = avail_h,
+                categories = {
+                    { title = _("Progress"), children = chart_children },
+                },
+            }
+            if #chart_blocks > 0 then
+                chart_blocks[1].force_new_page = true
+                for _, b in ipairs(chart_blocks) do
+                    blocks[#blocks + 1] = b
+                end
+            end
+        end
+
+        return blocks
     end
 
     local function buildCalendar(ctx, card_w, SZ)
@@ -358,15 +477,17 @@ function M.show(opts)
         local card_w  = Frames.cardWidth(inner_w)
         local avail_h = ctx.page_h
 
+        if active_tab == "overview" then
+            return buildOverviewBlocks(ctx, inner_w, card_w, avail_h, SZ)
+        end
+
         local categories
         if active_tab == "calendar" then
             categories = buildCalendar(ctx, card_w, SZ)
-        elseif active_tab == "habits" then
+        else
             categories = buildPlaceholderTab(ctx, card_w, SZ,
                 _("Reading Habits"), "chart",
                 _("Next steps: this week vs last week, weekly activity, time of day, weekdays and duration distribution."))
-        else
-            categories = buildOverview(ctx, card_w, SZ)
         end
 
         return Frames.flow{
