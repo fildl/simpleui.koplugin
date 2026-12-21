@@ -35,6 +35,7 @@ Launcher.LOADING_NOTICE_KEY = "simpleui_stats_loading_notice"
 --   show     function of that module that does it
 --   notice   false for windows that open without the loading notice
 local STATS_WINDOWS = {
+    stats_hub      = { module = "screens/stats_hub/sui_stats_hub_window", show = "show" },
     insights       = { module = "screens/insights/sui_insights_window", show = "show" },
     streak         = { module = "screens/insights/sui_streak_window", show = "show" },
     finished_books = { module = "screens/stats/sui_finished_books_window", show = "show", notice = false },

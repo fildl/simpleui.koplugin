@@ -886,7 +886,8 @@ local function _registerBuiltins()
                 local ok, Launcher = pcall(require, "screens/sui_stats_launcher")
                 if ok and Launcher then
                     QA.trackIndicatorViaCallback(plugin, "stats_calendar", function(restore)
-                        Launcher.open("insights", { on_close = restore })
+                        local target = SUISettings:nilOrTrue("simpleui_stats_use_hub") and "stats_hub" or "insights"
+                        Launcher.open(target, { on_close = restore })
                     end)
                 else
                     local ok2, err = pcall(function()

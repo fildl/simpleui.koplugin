@@ -124,6 +124,13 @@ local function _manualInAllTimeItem(refresh)
     }
 end
 
+local function _useStatsHubItem()
+    return _nilOrTrueToggle(
+        _("Open Stats Hub from Bottom Bar"),
+        _("When enabled, tapping Stats in the bottom bar opens the custom Stats Hub instead of the classic Reading Insights window."),
+        "simpleui_stats_use_hub")
+end
+
 function StatsMenu.makeMenuItems(opts)
     opts = opts or {}
     local refresh     = opts.refresh
@@ -134,10 +141,12 @@ function StatsMenu.makeMenuItems(opts)
         return { text = text, separator = separator, callback = function() open_window(id) end }
     end
     return {
+        windowItem(_("Stats Hub"),        "stats_hub"),
         windowItem(_("Reading Insights"), "insights"),
         windowItem(_("Finished Books"),   "finished_books"),
         windowItem(_("Streak"),           "streak"),
         windowItem(_("Reading Heatmap"),  "heatmap", true),
+        _useStatsHubItem(),
         StatsMenu.makeStreakModeItem(refresh),
         {
             text           = _("Reading Goals"),
