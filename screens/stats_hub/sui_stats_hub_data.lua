@@ -4,6 +4,7 @@
 -- calculators without modifying upstream insight windows.
 
 local _           = require("infra/sui_i18n").translate
+local Config      = require("infra/sui_config")
 local DateNames   = require("infra/sui_datenames")
 local Finished    = require("infra/stats/sui_stats_finished")
 local Ledger      = require("infra/stats/sui_stats_ledger")
@@ -669,6 +670,404 @@ function Data.getMonthlyReading(period)
     }
     _cache[key] = res
     return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 4b: Languages (Finished books matched against statistics.sqlite3)
+-- ---------------------------------------------------------------------------
+
+local _LANG_NAMES = {
+    it = "Italian",  ita = "Italian",
+    en = "English",  eng = "English",
+    fr = "French",   fra = "French",   fre = "French",
+    es = "Spanish",  spa = "Spanish",
+    de = "German",   deu = "German",   ger = "German",
+    ja = "Japanese", jpn = "Japanese",
+    pt = "Portuguese", por = "Portuguese",
+    ru = "Russian",  rus = "Russian",
+    zh = "Chinese",  zho = "Chinese",  chi = "Chinese",
+    la = "Latin",    lat = "Latin",
+    nl = "Dutch",    nld = "Dutch",    dut = "Dutch",
+    pl = "Polish",   pol = "Polish",
+    sv = "Swedish",  swe = "Swedish",
+    el = "Greek",    ell = "Greek",    gre = "Greek",
+    ko = "Korean",   kor = "Korean",
+    ar = "Arabic",   ara = "Arabic",
+}
+
+local function _normalizeLanguage(raw)
+    if type(raw) ~= "string" then return nil end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if trimmed == "" then return nil end
+    local low = trimmed:lower()
+    if low == "n/a" or low == "und" or low == "unknown" or low == "none" then
+        return nil
+    end
+    local primary = low:match("^([a-z]+)") or low
+    return _LANG_NAMES[primary] or _LANG_NAMES[low] or primary:upper()
+end
+
+-- Reads language lookup maps once per session from:
+--   1. statistics.sqlite3 (by md5 and lower(title))
+--   2. bookinfo_cache.sqlite3 (by filepath and lower(title)) as automatic
+--      fallback for books marked Finished without reading sessions in stats DB.
+local function _getBookLanguageMaps()
+    if _cache.book_lang_maps ~= nil then
+        return _cache.book_lang_maps.by_md5, _cache.book_lang_maps.by_path, _cache.book_lang_maps.by_title
+    end
+    local by_md5, by_path, by_title = {}, {}, {}
+
+    local conn = Config.openStatsDB()
+    if conn then
+        pcall(function()
+            local stmt = conn:prepare("SELECT md5, title, language FROM book ORDER BY last_open DESC")
+            if stmt then
+                for row in stmt:rows() do
+                    local lang = _normalizeLanguage(row[3])
+                    if lang then
+                        local md5   = type(row[1]) == "string" and row[1] or nil
+                        local title = type(row[2]) == "string" and row[2]:lower() or nil
+                        if md5 and md5 ~= "" and not by_md5[md5] then
+                            by_md5[md5] = lang
+                        end
+                        if title and title ~= "" and not by_title[title] then
+                            by_title[title] = lang
+                        end
+                    end
+                end
+                stmt:close()
+            end
+        end)
+        pcall(conn.close, conn)
+    end
+
+    -- Fallback: CoverBrowser's bookinfo_cache.sqlite3 (read-only short query).
+    pcall(function()
+        local SQ3 = require("lua-ljsqlite3/init")
+        local lfs = require("libs/libkoreader-lfs")
+        local ds  = require("datastorage")
+        local cache_path = ds:getSettingsDir() .. "/bookinfo_cache.sqlite3"
+        if lfs.attributes(cache_path, "mode") ~= "file" then return end
+        local bconn = SQ3.open(cache_path, "ro")
+        if not bconn then return end
+        pcall(function()
+            bconn:exec("PRAGMA busy_timeout = 2000;")
+            local stmt = bconn:prepare(
+                "SELECT directory, filename, title, language FROM bookinfo WHERE language IS NOT NULL AND language != ''"
+            )
+            if stmt then
+                for row in stmt:rows() do
+                    local lang = _normalizeLanguage(row[4])
+                    if lang then
+                        local dir   = type(row[1]) == "string" and row[1] or nil
+                        local fname = type(row[2]) == "string" and row[2] or nil
+                        local title = type(row[3]) == "string" and row[3]:lower() or nil
+                        if dir and fname then
+                            local fp = (dir:sub(-1) == "/") and (dir .. fname) or (dir .. "/" .. fname)
+                            if not by_path[fp] then by_path[fp] = lang end
+                        end
+                        if title and title ~= "" and not by_title[title] then
+                            by_title[title] = lang
+                        end
+                    end
+                end
+                stmt:close()
+            end
+        end)
+        pcall(bconn.close, bconn)
+    end)
+
+    _cache.book_lang_maps = { by_md5 = by_md5, by_path = by_path, by_title = by_title }
+    return by_md5, by_path, by_title
+end
+
+--- Returns language breakdown for Finished books in `period` ("all" or year):
+---   items            { { label = string, count = N, pct = 0..100, is_unknown = bool }, ... }
+---   total_books      number
+---   known_languages  number
+function Data.getLanguages(period)
+    local key = "languages_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local books
+    local manual_all = true
+    if period == "all" then
+        books = Finished.getFinishedBooks()
+        manual_all = SUISettings.FinishedBooks and SUISettings.FinishedBooks.manualInAllTime()
+    else
+        local y = tonumber(period) or tonumber(os.date("%Y"))
+        books = Finished.getFinishedBooks(y)
+    end
+
+    if not books or #books == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local by_md5, by_path, by_title = _getBookLanguageMaps()
+    local counts = {}
+    local unknown_count = 0
+    local total_books = 0
+
+    for _, book in ipairs(books) do
+        if not book.exclude_from_goals and (manual_all or not book.manual) then
+            local c = book.count or 1
+            total_books = total_books + c
+
+            local lang = nil
+            if type(book.md5) == "string" and book.md5 ~= "" then
+                local base_md5 = book.md5:gsub("#%d+$", "")
+                lang = by_md5[base_md5]
+            end
+            if not lang and type(book.filepath) == "string" and book.filepath ~= "" then
+                lang = by_path[book.filepath]
+            end
+            if not lang and type(book.title) == "string" and book.title ~= "" then
+                lang = by_title[book.title:lower()]
+            end
+
+            if lang then
+                counts[lang] = (counts[lang] or 0) + c
+            else
+                unknown_count = unknown_count + c
+            end
+        end
+    end
+
+    if total_books <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local known = {}
+    for lang, cnt in pairs(counts) do
+        known[#known + 1] = { label = lang, count = cnt, is_unknown = false }
+    end
+    table.sort(known, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        return a.label < b.label
+    end)
+
+    local known_languages = #known
+
+    -- Cap displayed known languages at 5 + "Other" so the list always fits cleanly.
+    local MAX_KNOWN = 6
+    local items = {}
+    if #known > MAX_KNOWN then
+        for i = 1, MAX_KNOWN - 1 do
+            items[#items + 1] = known[i]
+        end
+        local other_cnt = 0
+        for i = MAX_KNOWN, #known do
+            other_cnt = other_cnt + known[i].count
+        end
+        items[#items + 1] = { label = _("Other"), count = other_cnt, is_unknown = false }
+    else
+        items = known
+    end
+
+    -- Unknown is always placed last.
+    if unknown_count > 0 then
+        items[#items + 1] = { label = _("Unknown"), count = unknown_count, is_unknown = true }
+    end
+
+    for _, item in ipairs(items) do
+        item.pct = math.floor((item.count / total_books) * 100 + 0.5)
+    end
+
+    local res = {
+        items           = items,
+        total_books     = total_books,
+        known_languages = known_languages,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 5: Yearly Reading Calendar (3x4 month dot grid, single year only)
+-- ---------------------------------------------------------------------------
+
+local function _classifyLevel(secs, max_secs)
+    if not secs or secs <= 0 or not max_secs or max_secs <= 0 then return 0 end
+    local r = secs / max_secs
+    if r <= 0.25 then return 1 end
+    if r <= 0.50 then return 2 end
+    if r <= 0.75 then return 3 end
+    return 4
+end
+
+--- Returns 12-month calendar data for integer `year`, or nil for "all" / no DB.
+---   year       number
+---   max_secs   number
+---   has_best   boolean
+---   months     array[1..12] of {
+---                label, first_wd (1=Mon..7=Sun), days_in_month,
+---                levels = { [1..days] = 0..4 }, best_day = number|nil
+---              }
+function Data.getYearlyCalendar(year)
+    if type(year) ~= "number" then return nil end
+    local key = "yearly_cal_" .. tostring(year)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local ledger = _getLedger()
+    if not ledger then
+        _cache[key] = false
+        return nil
+    end
+
+    local from_day = string.format("%04d-01-01", year)
+    local to_day   = string.format("%04d-12-31", year)
+    local daily    = ledger:dailySeconds(from_day, to_day) or {}
+
+    local max_secs = 0
+    local best_month, best_day = nil, nil
+    for m = 1, 12 do
+        local dim = os.date("*t", os.time{ year = year, month = m + 1, day = 0, hour = 12 }).day
+        for d = 1, dim do
+            local day_key = string.format("%04d-%02d-%02d", year, m, d)
+            local s = daily[day_key] or 0
+            if s > max_secs then
+                max_secs   = s
+                best_month = m
+                best_day   = d
+            end
+        end
+    end
+
+    local months_short = DateNames.monthShort()
+    local months = {}
+    for m = 1, 12 do
+        local first_t  = os.date("*t", os.time{ year = year, month = m, day = 1, hour = 12 })
+        local first_wd = (first_t.wday == 1) and 7 or (first_t.wday - 1) -- 1=Mon..7=Sun
+        local dim      = os.date("*t", os.time{ year = year, month = m + 1, day = 0, hour = 12 }).day
+        local levels   = {}
+        for d = 1, dim do
+            local day_key = string.format("%04d-%02d-%02d", year, m, d)
+            levels[d] = _classifyLevel(daily[day_key] or 0, max_secs)
+        end
+        months[m] = {
+            label         = months_short[m]:lower(),
+            first_wd      = first_wd,
+            days_in_month = dim,
+            levels        = levels,
+            best_day      = (best_month == m) and best_day or nil,
+        }
+    end
+
+    local cal = {
+        year     = year,
+        max_secs = max_secs,
+        has_best = max_secs > 0,
+        months   = months,
+    }
+    _cache[key] = cal
+    return cal
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 6: Streak Lengths Histogram (6 duration buckets, respects streak mode)
+-- ---------------------------------------------------------------------------
+
+local _STREAK_BUCKETS = {
+    { label = "1d",    max = 1 },
+    { label = "2-3d",  max = 3 },
+    { label = "4-7d",  max = 7 },
+    { label = "8-14d", max = 14 },
+    { label = "15-30d", max = 30 },
+    { label = "30+d",  max = math.huge },
+}
+
+--- Returns streak-length histogram data for `period` ("all" or integer year):
+---   values        number[]  -- streak counts per bucket (6 entries)
+---   labels        string[]  -- "1d", "2-3d", "4-7d", "8-14d", "15-30d", "30+d"
+---   streak_count  number
+---   avg_days      number    -- average streak length in days
+function Data.getStreakHistogram(period)
+    local key = "streak_hist_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local ledger = _getLedger()
+    if not ledger then
+        _cache[key] = false
+        return nil
+    end
+
+    local raw_dates = ledger:activeDates()
+    local set, days = {}, {}
+    local function addDay(d)
+        if type(d) == "string" and not set[d] then
+            set[d] = true
+            days[#days + 1] = d
+        end
+    end
+
+    if type(period) == "number" then
+        local prefix = string.format("%04d-", period)
+        for _, e in ipairs(raw_dates) do
+            if e[1]:sub(1, 5) == prefix then addDay(e[1]) end
+        end
+        local frozen = SUIStreak.getFrozenDatesInRange(
+            string.format("%04d-01-01", period),
+            string.format("%04d-12-31", period)
+        )
+        for _, d in ipairs(frozen or {}) do addDay(d) end
+    else
+        for _, e in ipairs(raw_dates) do addDay(e[1]) end
+        local frozen = SUIStreak.getFrozenDatesInRange(nil, nil)
+        for _, d in ipairs(frozen or {}) do addDay(d) end
+    end
+
+    if #days == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    table.sort(days)
+
+    local runs = {}
+    local run, prev = 0, nil
+    for _, d in ipairs(days) do
+        if prev and SUIStreak.prevDay(d) == prev then
+            run = run + 1
+        else
+            if run > 0 then runs[#runs + 1] = run end
+            run = 1
+        end
+        prev = d
+    end
+    if run > 0 then runs[#runs + 1] = run end
+
+    if #runs == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local values, labels = {}, {}
+    for i, b in ipairs(_STREAK_BUCKETS) do
+        values[i] = 0
+        labels[i] = b.label
+    end
+
+    local total_days = 0
+    for _, len in ipairs(runs) do
+        total_days = total_days + len
+        for i, b in ipairs(_STREAK_BUCKETS) do
+            if len <= b.max then
+                values[i] = values[i] + 1
+                break
+            end
+        end
+    end
+
+    local hist = {
+        values       = values,
+        labels       = labels,
+        streak_count = #runs,
+        avg_days     = total_days / #runs,
+    }
+    _cache[key] = hist
+    return hist
 end
 
 -- ---------------------------------------------------------------------------

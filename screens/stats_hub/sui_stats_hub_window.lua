@@ -340,6 +340,48 @@ function M.show(opts)
         }
     end
 
+    local function buildLanguagesCard(cm, SZ)
+        local data = Data.getLanguages(selected_period)
+        if not data or #data.items == 0 then return nil end
+
+        local content_w = cm.content_w
+        local chart = HubCharts.languageBreakdown{
+            w     = content_w,
+            h     = cm.plot_h,
+            SZ    = SZ,
+            items = data.items,
+            color = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+        }
+        if not chart then return nil end
+
+        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local books_str = string.format(N_("%s book", "%s books", data.total_books), Data.fmtCount(data.total_books))
+        local caption_str = books_str
+        if data.known_languages and data.known_languages > 0 then
+            local langs_str = string.format(N_("%d language", "%d languages", data.known_languages),
+                data.known_languages)
+            caption_str = string.format("%s · %s", books_str, langs_str)
+        end
+
+        local footer = UI.makeColoredText{
+            text                   = caption_str,
+            face                   = face_cap,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = content_w,
+            truncate_with_ellipsis = true,
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Languages"),
+            icon    = "book",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
     local function buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
         local page1_cats = {}
         local function addP1(title, children)
@@ -422,15 +464,116 @@ function M.show(opts)
         -- Page 4: Monthly Reading
         appendChartPage(buildMonthlyReadingCard(cm, SZ))
 
+        -- Page 5: Languages
+        appendChartPage(buildLanguagesCard(cm, SZ))
+
         return blocks
     end
 
-    local function buildCalendar(ctx, card_w, SZ)
+    local function buildReadingCalendarCard(cm, SZ)
+        if type(selected_period) ~= "number" then return nil end
+        local cal = Data.getYearlyCalendar(selected_period)
+        if not cal then return nil end
+
+        local ink   = SUIStyle.accent(SUIStyle.COLOR.text_primary)
+        local chart = HubCharts.yearlyCalendar{
+            w      = cm.content_w,
+            h      = cm.plot_h,
+            SZ     = SZ,
+            months = cal.months,
+            color  = ink,
+        }
+        if not chart then return nil end
+
+        local legend = HubCharts.calendarLegend{
+            SZ        = SZ,
+            color     = ink,
+            show_best = cal.has_best,
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Reading Calendar"),
+            icon    = "calendar_select",
+            chart   = chart,
+            footer  = legend,
+        }
+    end
+
+    local function buildStreakHistogramCard(inner_w, avail_h, SZ)
+        local data = Data.getStreakHistogram(selected_period)
+        if not data or #data.values == 0 then return nil end
+
+        local cm = HubCharts.chartCardMetrics(inner_w, avail_h, SZ, {
+            top_gap        = 0,
+            compact_footer = true,
+        })
+
+        local chart = HubCharts.barChart{
+            w            = cm.content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = 46,
+            integer_only = true,
+        }
+        if not chart then return nil end
+
+        local avg = data.avg_days or 0
+        local avg_str
+        if math.abs(avg - math.floor(avg + 0.5)) < 0.05 then
+            local n = math.floor(avg + 0.5)
+            avg_str = string.format(N_("Avg %d day", "Avg %d days", n), n)
+        else
+            avg_str = string.format(_("Avg %.1f days"), avg)
+        end
+
+        local face_cap = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local footer = UI.makeColoredText{
+            text                   = avg_str,
+            face                   = face_cap,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = cm.content_w,
+            truncate_with_ellipsis = true,
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Streak Lengths"),
+            icon    = "streak",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
+    local function buildCalendarBlocks(ctx, inner_w, card_w, body_h, SZ)
         local is_all_time     = (selected_period == "all")
         local is_current_year = (selected_period == current_year)
-        local summary         = Data.getSummary(selected_period)
-        local streak          = summary.streak or {}
-        local best_dates      = Data.fmtDayRange(streak.best_start, streak.best_end, is_all_time)
+        local blocks          = {}
+        local top_gap         = SZ(Screen:scaleBySize(8))
+
+        -- Page 1 (specific year only): full-page 3x4 Reading Calendar.
+        -- In All Time mode, the calendar page is hidden so Streaks opens directly.
+        if not is_all_time then
+            local cm       = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
+            local cal_card = buildReadingCalendarCard(cm, SZ)
+            if cal_card then
+                blocks[#blocks + 1] = VerticalGroup:new{
+                    align = "left",
+                    VerticalSpan:new{ width = cm.top_gap },
+                    cal_card,
+                }
+            end
+        end
+
+        local summary    = Data.getSummary(selected_period)
+        local streak     = summary.streak or {}
+        local best_dates = Data.fmtDayRange(streak.best_start, streak.best_end, is_all_time)
 
         local streak_best_tile = {
             icon  = "trophy",
@@ -471,45 +614,26 @@ function M.show(opts)
             }
         end
 
-        local content_w  = Frames.contentWidth(ctx.inner_w, SZ)
-        local face_body  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_BODY))
-        local period_lbl = is_all_time and _("All Time") or tostring(selected_period)
+        -- Combined Streaks page: 2 KPI tiles on top + Streak Lengths histogram filling the rest.
+        local gap         = SZ(Screen:scaleBySize(10))
+        local remaining_h = body_h - top_gap - streak_row:getSize().h - gap
+        local hist_card   = buildStreakHistogramCard(inner_w, remaining_h, SZ)
 
-        local placeholder = Frames.card{
-            w       = card_w,
-            SZ      = SZ,
-            title   = _("Reading Calendar"),
-            icon    = "calendar_select",
-            content = VerticalGroup:new{
-                align = "left",
-                TextBoxWidget:new{
-                    text    = _("Next steps: 4×3 yearly reading calendar and streak length histogram."),
-                    face    = face_body,
-                    fgcolor = UI.CLR_TEXT_SUB,
-                    width   = content_w,
-                },
-                VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
-                UI.makeColoredText{
-                    text      = string.format(_("Period: %s · %s active days"),
-                                    period_lbl, Data.fmtCount(summary.active_days)),
-                    face      = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL)),
-                    fgcolor   = SUIStyle.COLOR.text_primary,
-                    bold      = true,
-                    max_width = content_w,
-                },
-            },
+        local streak_page = VerticalGroup:new{
+            align = "left",
+            VerticalSpan:new{ width = top_gap },
+            streak_row,
         }
+        if hist_card then
+            streak_page[#streak_page + 1] = VerticalSpan:new{ width = gap }
+            streak_page[#streak_page + 1] = hist_card
+        end
+        if #blocks > 0 then
+            streak_page.force_new_page = true
+        end
+        blocks[#blocks + 1] = streak_page
 
-        return {
-            {
-                title    = _("Streaks"),
-                children = { streak_row },
-            },
-            {
-                title    = _("Calendar"),
-                children = { placeholder },
-            },
-        }
+        return blocks
     end
 
     local function buildPlaceholderTab(ctx, card_w, SZ, title, icon, description)
@@ -566,16 +690,13 @@ function M.show(opts)
 
         if active_tab == "overview" then
             return buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
+        elseif active_tab == "calendar" then
+            return buildCalendarBlocks(ctx, inner_w, card_w, body_h, SZ)
         end
 
-        local categories
-        if active_tab == "calendar" then
-            categories = buildCalendar(ctx, card_w, SZ)
-        else
-            categories = buildPlaceholderTab(ctx, card_w, SZ,
-                _("Reading Habits"), "chart",
-                _("Next steps: this week vs last week, weekly activity, time of day, weekdays and duration distribution."))
-        end
+        local categories = buildPlaceholderTab(ctx, card_w, SZ,
+            _("Reading Habits"), "chart",
+            _("Next steps: this week vs last week, weekly activity, time of day, weekdays and duration distribution."))
 
         return Frames.flow{
             inner_w    = inner_w,
