@@ -6,9 +6,7 @@
 local Device          = require("device")
 local Font            = require("ui/font")
 local Geom            = require("ui/geometry")
-local LineWidget      = require("ui/widget/linewidget")
 local OverlapGroup    = require("ui/widget/overlapgroup")
-local Size            = require("ui/size")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
@@ -52,6 +50,7 @@ function M.show(opts)
     local active_tab      = _last_tab or "overview"
 
     local win_ref
+    local cached_header
 
     local function resetPageAndRepaint(ctx)
         if win_ref then win_ref._current_page = 1 end
@@ -162,29 +161,21 @@ function M.show(opts)
             top_row,
             VerticalSpan:new{ width = gap_v },
             strip,
-            VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
-            LineWidget:new{
-                dimen      = Geom:new{ w = inner_w, h = Size.line.thin },
-                background = SUIStyle.COLOR.gray,
-            },
+            VerticalSpan:new{ width = SZ(Screen:scaleBySize(6)) },
         }
     end
 
-    local function buildCumulativePagesCard(ctx, card_w, avail_h, SZ)
+    local function buildCumulativePagesCard(cm, SZ)
         local cum = Data.getCumulativePages(selected_period)
         if not cum then return nil end
 
-        local content_w = Frames.contentWidth(ctx.inner_w, SZ)
-        local chart_h   = math.max(
-            SZ(Screen:scaleBySize(140)),
-            math.min(SZ(Screen:scaleBySize(210)), math.floor(avail_h * 0.44))
-        )
+        local content_w = cm.content_w
         local ink       = SUIStyle.accent(SUIStyle.COLOR.text_primary)
         local cmp_ink   = SUIStyle.shade(ink, 0.55)
 
         local chart = HubCharts.areaChart{
             w             = content_w,
-            h             = chart_h,
+            h             = cm.plot_h,
             SZ            = SZ,
             primary_pts   = cum.primary_pts,
             compare_pts   = cum.compare_pts,
@@ -193,7 +184,7 @@ function M.show(opts)
             compare_color = cmp_ink,
         }
 
-        local face_cap = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local avg_pages = (cum.calendar_days and cum.calendar_days > 0)
             and math.floor(cum.primary_total / cum.calendar_days + 0.5)
             or 0
@@ -201,24 +192,20 @@ function M.show(opts)
         local main_caption = string.format(_("%s pages · %s/day"),
             Data.fmtCount(cum.primary_total), Data.fmtCount(avg_pages))
 
-        local body = VerticalGroup:new{
-            align = "left",
-            chart,
-            VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
-        }
+        local footer = VerticalGroup:new{ align = "left" }
 
         if cum.compare_label then
-            body[#body + 1] = HubCharts.seriesLegend{
+            footer[#footer + 1] = HubCharts.seriesLegend{
                 SZ            = SZ,
                 primary_label = cum.primary_label,
                 compare_label = cum.compare_label,
                 color         = ink,
                 compare_color = cmp_ink,
             }
-            body[#body + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(6)) }
+            footer[#footer + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(4)) }
         end
 
-        body[#body + 1] = UI.makeColoredText{
+        footer[#footer + 1] = UI.makeColoredText{
             text                   = main_caption,
             face                   = face_cap,
             fgcolor                = SUIStyle.COLOR.text_primary,
@@ -238,8 +225,8 @@ function M.show(opts)
                 cmp_text = string.format(_("%s: %s pages"),
                     cum.compare_label, Data.fmtCount(cum.compare_total))
             end
-            body[#body + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(2)) }
-            body[#body + 1] = UI.makeColoredText{
+            footer[#footer + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(2)) }
+            footer[#footer + 1] = UI.makeColoredText{
                 text                   = cmp_text,
                 face                   = face_cap,
                 fgcolor                = UI.CLR_TEXT_SUB,
@@ -248,16 +235,112 @@ function M.show(opts)
             }
         end
 
-        return Frames.card{
-            w       = card_w,
+        return HubCharts.chartCard{
+            metrics = cm,
             SZ      = SZ,
             title   = _("Cumulative Pages"),
             icon    = "chart",
-            content = body,
+            chart   = chart,
+            footer  = footer,
         }
     end
 
-    local function buildOverviewBlocks(ctx, inner_w, card_w, avail_h, SZ)
+    local function buildBooksCompletedCard(cm, SZ)
+        local data = Data.getBooksCompleted(selected_period)
+        if not data or #data.values == 0 then return nil end
+
+        local content_w = cm.content_w
+        local max_bar_w = (#data.values <= 6) and 52 or 38
+
+        local chart = HubCharts.barChart{
+            w            = content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            highlight    = data.highlight,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = max_bar_w,
+            integer_only = true,
+        }
+        if not chart then return nil end
+
+        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local total_str = string.format(N_("%s book", "%s books", data.total), Data.fmtCount(data.total))
+        local caption_str = data.truncated_years
+            and string.format(_("Last 12 years · %s"), total_str)
+            or total_str
+
+        local footer = UI.makeColoredText{
+            text                   = caption_str,
+            face                   = face_cap,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = content_w,
+            truncate_with_ellipsis = true,
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Books Completed"),
+            icon    = "book",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
+    local function buildMonthlyReadingCard(cm, SZ)
+        local data = Data.getMonthlyReading(selected_period)
+        if not data then return nil end
+
+        local content_w = cm.content_w
+
+        local function fmtHoursTick(v)
+            if v <= 0 then return "0" end
+            if math.abs(v - math.floor(v + 0.5)) < 0.05 then
+                return string.format("%dh", math.floor(v + 0.5))
+            end
+            return string.format("%.1fh", v)
+        end
+
+        local chart = HubCharts.barChart{
+            w         = content_w,
+            h         = cm.plot_h,
+            SZ        = SZ,
+            values    = data.values,
+            labels    = data.labels,
+            highlight = data.highlight,
+            color     = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            y_fmt     = fmtHoursTick,
+        }
+        if not chart then return nil end
+
+        local face_cap    = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+        local caption_str = string.format(_("%s · avg %s/month"),
+            Data.fmtDuration(data.total_secs),
+            Data.fmtDuration(data.avg_month_secs))
+
+        local footer = UI.makeColoredText{
+            text                   = caption_str,
+            face                   = face_cap,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = content_w,
+            truncate_with_ellipsis = true,
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = data.is_average and _("Monthly Reading (Avg)") or _("Monthly Reading"),
+            icon    = "clock",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
+    local function buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
         local page1_cats = {}
         local function addP1(title, children)
             page1_cats[#page1_cats + 1] = { title = title, children = children }
@@ -312,33 +395,32 @@ function M.show(opts)
         local blocks = Frames.flow{
             inner_w    = inner_w,
             SZ         = SZ,
-            max_h      = avail_h,
+            max_h      = body_h,
             categories = page1_cats,
         }
 
-        -- Page 2+: Overview charts (dedicated charts section).
-        local chart_children = {}
-        local cum_card = buildCumulativePagesCard(ctx, card_w, avail_h, SZ)
-        if cum_card then
-            chart_children[#chart_children + 1] = cum_card
+        local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
+
+        -- Helper to append a dedicated full-page chart card (no redundant outer heading).
+        local function appendChartPage(card)
+            if not card then return end
+            local page = VerticalGroup:new{
+                align = "left",
+                VerticalSpan:new{ width = cm.top_gap },
+                card,
+            }
+            page.force_new_page = true
+            blocks[#blocks + 1] = page
         end
 
-        if #chart_children > 0 then
-            local chart_blocks = Frames.flow{
-                inner_w    = inner_w,
-                SZ         = SZ,
-                max_h      = avail_h,
-                categories = {
-                    { title = _("Progress"), children = chart_children },
-                },
-            }
-            if #chart_blocks > 0 then
-                chart_blocks[1].force_new_page = true
-                for _, b in ipairs(chart_blocks) do
-                    blocks[#blocks + 1] = b
-                end
-            end
-        end
+        -- Page 2: Cumulative Pages
+        appendChartPage(buildCumulativePagesCard(cm, SZ))
+
+        -- Page 3: Books Completed
+        appendChartPage(buildBooksCompletedCard(cm, SZ))
+
+        -- Page 4: Monthly Reading
+        appendChartPage(buildMonthlyReadingCard(cm, SZ))
 
         return blocks
     end
@@ -475,10 +557,15 @@ function M.show(opts)
         local inner_w = ctx.inner_w
         local SZ      = ctx.SZ
         local card_w  = Frames.cardWidth(inner_w)
-        local avail_h = ctx.page_h
+
+        -- Build the header once so screen_headers reuses it and we know its
+        -- exact pixel height for full-page chart sizing.
+        cached_header  = buildHeader(ctx)
+        local header_h = cached_header:getSize().h
+        local body_h   = math.max(SZ(Screen:scaleBySize(220)), ctx.page_h - header_h)
 
         if active_tab == "overview" then
-            return buildOverviewBlocks(ctx, inner_w, card_w, avail_h, SZ)
+            return buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
         end
 
         local categories
@@ -493,7 +580,7 @@ function M.show(opts)
         return Frames.flow{
             inner_w    = inner_w,
             SZ         = SZ,
-            max_h      = avail_h,
+            max_h      = body_h,
             categories = categories,
         }
     end
@@ -501,19 +588,24 @@ function M.show(opts)
     local portrait_w, portrait_h = UI.getPortraitDims()
 
     local win = SUIWindow:new{
-        name           = "sui_win_stats_hub",
-        icon           = "chart",
-        on_back        = opts.on_back,
-        title          = _("Stats"),
-        width          = math.floor(portrait_w * 0.94),
-        height         = math.floor(portrait_h * 0.85),
-        position       = "bottom",
-        navpager_mode  = Config.isNavpagerEnabled and Config.isNavpagerEnabled() or false,
+        name            = "sui_win_stats_hub",
+        icon            = "chart",
+        on_back         = opts.on_back,
+        title           = _("Stats"),
+        width           = math.floor(portrait_w * 0.94),
+        height          = math.floor(portrait_h * 0.85),
+        position        = "bottom",
+        hide_page_label = true,
+        navpager_mode   = Config.isNavpagerEnabled and Config.isNavpagerEnabled() or false,
         screens        = {
             __root__ = buildRootScreen,
         },
         screen_headers = {
-            __root__ = buildHeader,
+            __root__ = function(ctx)
+                local h = cached_header
+                cached_header = nil
+                return h or buildHeader(ctx)
+            end,
         },
         on_close = function()
             Data.clearCache()

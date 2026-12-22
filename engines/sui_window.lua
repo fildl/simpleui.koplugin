@@ -395,11 +395,12 @@ function SUIWindow:new(opts)
 
     local o = setmetatable({}, SUIWindow)
 
-    o._opt_width     = opts.width
-    o._opt_height    = opts.height
+    o._opt_width       = opts.width
+    o._opt_height      = opts.height
     _applyGeometry(o, opts.width, opts.height)
-    o._navpager_mode = opts.navpager_mode == true
-    o._bottom_inset  = opts.bottom_inset or 0
+    o._navpager_mode   = opts.navpager_mode == true
+    o._hide_page_label = opts.hide_page_label == true
+    o._bottom_inset    = opts.bottom_inset or 0
     -- When true, the window shrinks to fit page 1's content instead of
     -- always occupying the full opts.height/default height. Only applied on
     -- the window's first paint. When content fits on one page, that's the
@@ -1029,8 +1030,10 @@ end
 -- ===========================================================================
 
 -- Height reserved at the bottom of a paginated screen for the dot bar.
-local function _dotBarH()
-    return SZ(Screen:scaleBySize(28)) + SZ(Screen:scaleBySize(18))
+function SUIWindow:_dotBarHeight()
+    local dot_h = SZ(Screen:scaleBySize(28))
+    if self._hide_page_label then return dot_h end
+    return dot_h + SZ(Screen:scaleBySize(18))
 end
 
 --- Icon button flush with an end of a title row. Its tap area reaches out to
@@ -1151,12 +1154,12 @@ function SUIWindow:_maxPageHeight(ctx)
         if title_bar then title_bar:free() end
     end
     return self._modal_max_h - 2 * Size.border.window - self._pad_v
-        - self._title_h - _dotBarH()
+        - self._title_h - self:_dotBarHeight()
 end
 
 function SUIWindow:_rebuildFrame(ctx, items)
     local border  = Size.border.window
-    local dot_h   = _dotBarH()
+    local dot_h   = self:_dotBarHeight()
     local inner_h = self._modal_h - 2 * border - self._pad_v
 
     local tb, title_h = self:_buildTitleBar(ctx)
@@ -1884,7 +1887,7 @@ end
 
 function SUIWindow:_buildDotBar(total_pages)
     local DOT_H   = SZ(Screen:scaleBySize(28))
-    local LABEL_H = SZ(Screen:scaleBySize(18))
+    local LABEL_H = self._hide_page_label and 0 or SZ(Screen:scaleBySize(18))
     local total_h = LABEL_H + DOT_H
 
     if total_pages <= 1 then
@@ -1895,17 +1898,6 @@ function SUIWindow:_buildDotBar(total_pages)
     end
 
     local TOUCH_W = SZ(Screen:scaleBySize(32))
-
-    local label_face = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_CAPTION))
-    local label_text = TextWidget:new{
-        text    = T(_("Page %1 of %2"), self._current_page, total_pages),
-        face    = label_face,
-        fgcolor = SUIStyle.COLOR.text_primary,
-    }
-    local label_centered = CenterContainer:new{
-        dimen = Geom:new{ w = self._inner_w, h = LABEL_H },
-        [1]   = label_text,
-    }
 
     local dot = _getPageDotClass():new{
         current_page = self._current_page,
@@ -1926,13 +1918,27 @@ function SUIWindow:_buildDotBar(total_pages)
         },
     }
 
-    local total_h = LABEL_H + DOT_H
-    local stacked = VerticalGroup:new{
-        align = "center",
-        dot_centered,
-        label_centered,
-    }
-    stacked.dimen = Geom:new{ w = self._inner_w, h = total_h }
+    local stacked
+    if self._hide_page_label then
+        stacked = dot_centered
+    else
+        local label_face = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_CAPTION))
+        local label_text = TextWidget:new{
+            text    = T(_("Page %1 of %2"), self._current_page, total_pages),
+            face    = label_face,
+            fgcolor = SUIStyle.COLOR.text_primary,
+        }
+        local label_centered = CenterContainer:new{
+            dimen = Geom:new{ w = self._inner_w, h = LABEL_H },
+            [1]   = label_text,
+        }
+        stacked = VerticalGroup:new{
+            align = "center",
+            dot_centered,
+            label_centered,
+        }
+        stacked.dimen = Geom:new{ w = self._inner_w, h = total_h }
+    end
 
     if not Device:isTouchDevice() then
         return stacked

@@ -3,13 +3,14 @@
 -- Reuses SimpleUI's shared stats ledger, finished-books ledger and streak
 -- calculators without modifying upstream insight windows.
 
-local _         = require("infra/sui_i18n").translate
-local DateNames = require("infra/sui_datenames")
-local Finished  = require("infra/stats/sui_stats_finished")
-local Ledger    = require("infra/stats/sui_stats_ledger")
-local SP        = require("infra/stats/sui_stats_provider")
-local SUIStreak = require("infra/stats/sui_stats_streak")
-local Text      = require("infra/sui_text")
+local _           = require("infra/sui_i18n").translate
+local DateNames   = require("infra/sui_datenames")
+local Finished    = require("infra/stats/sui_stats_finished")
+local Ledger      = require("infra/stats/sui_stats_ledger")
+local SP          = require("infra/stats/sui_stats_provider")
+local SUISettings = require("infra/sui_store")
+local SUIStreak   = require("infra/stats/sui_stats_streak")
+local Text        = require("infra/sui_text")
 
 local Data = {}
 
@@ -368,7 +369,7 @@ function Data.getCumulativePages(period)
             local dt = os.date("*t", ts)
             local lbl = multi_year
                 and tostring(dt.year)
-                or string.format("%s '%02d", months_short[dt.month], dt.year % 100)
+                or string.format("%s '%02d", months_short[dt.month]:lower(), dt.year % 100)
             x_ticks[#x_ticks + 1] = { t = t, label = lbl }
         end
 
@@ -399,7 +400,7 @@ function Data.getCumulativePages(period)
         for _, m in ipairs({ 1, 3, 5, 7, 9, 11 }) do
             local doy = _dayOfYear(string.format("%04d-%02d-01", y, m))
             if doy then
-                x_ticks[#x_ticks + 1] = { t = (doy - 1) / denom, label = months_short[m] }
+                x_ticks[#x_ticks + 1] = { t = (doy - 1) / denom, label = months_short[m]:lower() }
             end
         end
 
@@ -422,6 +423,250 @@ function Data.getCumulativePages(period)
         }
     end
 
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 3: Books Completed (monthly for single year, yearly for All Time)
+-- ---------------------------------------------------------------------------
+
+--- Returns bar-chart data for Books Completed in `period` ("all" or year):
+---   values          number[]
+---   labels          string[]
+---   value_labels    string[]
+---   highlight       number|nil  -- 1-based bar index to highlight (nil = all full ink)
+---   total           number      -- total finished books counted in period
+---   best_label      string|nil  -- display label of the highest bucket
+---   best_value      number
+---   truncated_years boolean     -- true when All Time spans > 14 years (shows last 12)
+function Data.getBooksCompleted(period)
+    local key = "books_completed_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local now          = os.date("*t")
+    local current_year = now.year
+    local months_short = DateNames.monthShort()
+
+    local values, labels, value_labels = {}, {}, {}
+    local highlight = nil
+    local total = 0
+    local best_label, best_value = nil, 0
+    local truncated_years = false
+
+    if period == "all" then
+        local manual_all = SUISettings.FinishedBooks and SUISettings.FinishedBooks.manualInAllTime()
+        local by_year = {}
+        local min_y, max_y = nil, nil
+
+        for _, book in ipairs(Finished.getFinishedBooks()) do
+            if not book.exclude_from_goals and (manual_all or not book.manual) then
+                local c = book.count or 1
+                total = total + c
+                local y = book.year
+                if y then
+                    by_year[y] = (by_year[y] or 0) + c
+                    if not min_y or y < min_y then min_y = y end
+                    if not max_y or y > max_y then max_y = y end
+                end
+            end
+        end
+
+        if total <= 0 or not min_y then
+            _cache[key] = false
+            return nil
+        end
+
+        if current_year > max_y then max_y = current_year end
+        local span = max_y - min_y + 1
+        local start_y = min_y
+        if span > 14 then
+            start_y = max_y - 11
+            span = 12
+            truncated_years = true
+        end
+
+        local short_lbl = span > 8
+        for y = start_y, max_y do
+            local idx = #values + 1
+            local v   = by_year[y] or 0
+            values[idx]       = v
+            labels[idx]       = short_lbl and string.format("'%02d", y % 100) or tostring(y)
+            value_labels[idx] = v > 0 and tostring(v) or ""
+            if y == current_year then highlight = idx end
+            if v > best_value then
+                best_value = v
+                best_label = tostring(y)
+            end
+        end
+    else
+        local y = tonumber(period) or current_year
+        local counts = {}
+        for m = 1, 12 do counts[m] = 0 end
+
+        for _, book in ipairs(Finished.getFinishedBooks(y)) do
+            if not book.exclude_from_goals then
+                local c = book.count or 1
+                total = total + c
+                local _, m = Finished.parseStamp(book.date_finished)
+                if m and m >= 1 and m <= 12 then
+                    counts[m] = counts[m] + c
+                end
+            end
+        end
+
+        if total <= 0 then
+            _cache[key] = false
+            return nil
+        end
+
+        for m = 1, 12 do
+            local v = counts[m]
+            values[m]       = v
+            labels[m]       = months_short[m]:lower()
+            value_labels[m] = v > 0 and tostring(v) or ""
+            if v > best_value then
+                best_value = v
+                best_label = months_short[m]
+            end
+        end
+        if y == current_year then highlight = now.month end
+    end
+
+    local res = {
+        values          = values,
+        labels          = labels,
+        value_labels    = value_labels,
+        highlight       = highlight,
+        total           = total,
+        best_label      = best_label,
+        best_value      = best_value,
+        truncated_years = truncated_years,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 4: Monthly Reading (total hours/month for a year, avg hours/month for All Time)
+-- ---------------------------------------------------------------------------
+
+--- Returns bar-chart data for Monthly Reading in `period` ("all" or year):
+---   values          number[]  -- hours (float) per month 1..12
+---   labels          string[]  -- "jan" .. "dec"
+---   highlight       number|nil
+---   is_average      boolean   -- true in All Time mode
+---   total_secs      number    -- total reading seconds in period
+---   avg_month_secs  number    -- average seconds per elapsed calendar month
+function Data.getMonthlyReading(period)
+    local key = "monthly_reading_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local ledger = _getLedger()
+    if not ledger or #ledger.list == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local now          = os.date("*t")
+    local current_year = now.year
+    local months_short = DateNames.monthShort()
+    local min_y, max_y = ledger:yearRange()
+
+    local values    = {}
+    local labels    = {}
+    local highlight = nil
+    local is_avg    = (period == "all")
+    local total_secs     = 0
+    local avg_month_secs = 0
+
+    for m = 1, 12 do
+        labels[m] = months_short[m]:lower()
+        values[m] = 0
+    end
+
+    if is_avg then
+        -- Sum seconds per calendar month across all history.
+        local month_secs = {}
+        for m = 1, 12 do month_secs[m] = 0 end
+        for _, e in ipairs(ledger.list) do
+            local m = tonumber(e.day:sub(6, 7))
+            if m and m >= 1 and m <= 12 then
+                month_secs[m] = month_secs[m] + (e.secs or 0)
+                total_secs    = total_secs + (e.secs or 0)
+            end
+        end
+        if total_secs <= 0 then
+            _cache[key] = false
+            return nil
+        end
+
+        -- Count how many times each calendar month 1..12 occurred between the
+        -- first recorded month and the latest month (max of last entry / today).
+        local first_day = ledger.list[1].day
+        local first_y   = tonumber(first_day:sub(1, 4))
+        local first_m   = tonumber(first_day:sub(6, 7))
+
+        local last_day = ledger.list[#ledger.list].day
+        local last_y   = tonumber(last_day:sub(1, 4))
+        local last_m   = tonumber(last_day:sub(6, 7))
+        if current_year > last_y or (current_year == last_y and now.month > last_m) then
+            last_y, last_m = current_year, now.month
+        end
+
+        local occurrences = {}
+        for m = 1, 12 do occurrences[m] = 0 end
+        local total_elapsed_months = 0
+        local y, m = first_y, first_m
+        while y < last_y or (y == last_y and m <= last_m) do
+            occurrences[m] = occurrences[m] + 1
+            total_elapsed_months = total_elapsed_months + 1
+            m = m + 1
+            if m > 12 then m = 1; y = y + 1 end
+        end
+
+        for mm = 1, 12 do
+            if occurrences[mm] > 0 then
+                values[mm] = (month_secs[mm] / occurrences[mm]) / 3600
+            end
+        end
+        avg_month_secs = total_elapsed_months > 0
+            and math.floor(total_secs / total_elapsed_months + 0.5)
+            or 0
+    else
+        local y = tonumber(period) or current_year
+        local totals = ledger:monthTotals(y)
+        local first_active_m = nil
+        for m = 1, 12 do
+            local secs = totals and totals[m] and totals[m].secs or 0
+            values[m]  = secs / 3600
+            total_secs = total_secs + secs
+            if secs > 0 and not first_active_m then
+                first_active_m = m
+            end
+        end
+
+        if total_secs <= 0 then
+            _cache[key] = false
+            return nil
+        end
+
+        local start_m = (min_y and y > min_y) and 1 or (first_active_m or 1)
+        local end_m   = (y == current_year) and math.max(now.month, start_m) or 12
+        local elapsed_months = math.max(1, end_m - start_m + 1)
+        avg_month_secs = math.floor(total_secs / elapsed_months + 0.5)
+
+        if y == current_year then highlight = now.month end
+    end
+
+    local res = {
+        values         = values,
+        labels         = labels,
+        highlight      = highlight,
+        is_average     = is_avg,
+        total_secs     = total_secs,
+        avg_month_secs = avg_month_secs,
+    }
     _cache[key] = res
     return res
 end
