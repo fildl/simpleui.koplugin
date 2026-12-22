@@ -1,7 +1,9 @@
 -- sui_stats_hub_window.lua — Simple UI
--- Isolated "Stats" hub window inspired by Kograph, tailored for e-ink.
--- Step 1 (MVP): fixed header with period selector + pill TabStrip (Overview /
--- Calendar / Habits), quick access to classic stats views, and core KPIs.
+-- Isolated "Stats" hub window inspired by Kograph, tailored for e-ink:
+-- Overview (KPIs, Cumulative Pages, Books Completed, Monthly Reading,
+-- Languages, Nationalities), Calendar (3x4 Reading Calendar, Streaks +
+-- Streak Lengths), and Habits (This Week vs Last Week, By Day of Week,
+-- Time of Day, Daily Duration).
 
 local Device          = require("device")
 local Font            = require("ui/font")
@@ -165,6 +167,30 @@ function M.show(opts)
         }
     end
 
+    local function makeCaption(text, max_w, SZ, is_sub)
+        return UI.makeColoredText{
+            text                   = text,
+            face                   = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL)),
+            fgcolor                = is_sub and UI.CLR_TEXT_SUB or SUIStyle.COLOR.text_primary,
+            bold                   = not is_sub,
+            max_width              = max_w,
+            truncate_with_ellipsis = true,
+        }
+    end
+
+    local function appendFullPageCard(blocks, top_gap, card, always_break)
+        if not card then return end
+        local page = VerticalGroup:new{
+            align = "left",
+            VerticalSpan:new{ width = top_gap },
+            card,
+        }
+        if always_break or #blocks > 0 then
+            page.force_new_page = true
+        end
+        blocks[#blocks + 1] = page
+    end
+
     local function buildCumulativePagesCard(cm, SZ)
         local cum = Data.getCumulativePages(selected_period)
         if not cum then return nil end
@@ -184,7 +210,6 @@ function M.show(opts)
             compare_color = cmp_ink,
         }
 
-        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local avg_pages = (cum.calendar_days and cum.calendar_days > 0)
             and math.floor(cum.primary_total / cum.calendar_days + 0.5)
             or 0
@@ -205,14 +230,7 @@ function M.show(opts)
             footer[#footer + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(4)) }
         end
 
-        footer[#footer + 1] = UI.makeColoredText{
-            text                   = main_caption,
-            face                   = face_cap,
-            fgcolor                = SUIStyle.COLOR.text_primary,
-            bold                   = true,
-            max_width              = content_w,
-            truncate_with_ellipsis = true,
-        }
+        footer[#footer + 1] = makeCaption(main_caption, content_w, SZ, false)
 
         if cum.compare_label and cum.compare_total and cum.compare_total > 0 then
             local cmp_text
@@ -226,13 +244,7 @@ function M.show(opts)
                     cum.compare_label, Data.fmtCount(cum.compare_total))
             end
             footer[#footer + 1] = VerticalSpan:new{ width = SZ(Screen:scaleBySize(2)) }
-            footer[#footer + 1] = UI.makeColoredText{
-                text                   = cmp_text,
-                face                   = face_cap,
-                fgcolor                = UI.CLR_TEXT_SUB,
-                max_width              = content_w,
-                truncate_with_ellipsis = true,
-            }
+            footer[#footer + 1] = makeCaption(cmp_text, content_w, SZ, true)
         end
 
         return HubCharts.chartCard{
@@ -265,20 +277,10 @@ function M.show(opts)
         }
         if not chart then return nil end
 
-        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local total_str = string.format(N_("%s book", "%s books", data.total), Data.fmtCount(data.total))
         local caption_str = data.truncated_years
             and string.format(_("Last 12 years · %s"), total_str)
             or total_str
-
-        local footer = UI.makeColoredText{
-            text                   = caption_str,
-            face                   = face_cap,
-            fgcolor                = SUIStyle.COLOR.text_primary,
-            bold                   = true,
-            max_width              = content_w,
-            truncate_with_ellipsis = true,
-        }
 
         return HubCharts.chartCard{
             metrics = cm,
@@ -286,7 +288,7 @@ function M.show(opts)
             title   = _("Books Completed"),
             icon    = "book",
             chart   = chart,
-            footer  = footer,
+            footer  = makeCaption(caption_str, content_w, SZ, false),
         }
     end
 
@@ -316,19 +318,9 @@ function M.show(opts)
         }
         if not chart then return nil end
 
-        local face_cap    = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local caption_str = string.format(_("%s · avg %s/month"),
             Data.fmtDuration(data.total_secs),
             Data.fmtDuration(data.avg_month_secs))
-
-        local footer = UI.makeColoredText{
-            text                   = caption_str,
-            face                   = face_cap,
-            fgcolor                = SUIStyle.COLOR.text_primary,
-            bold                   = true,
-            max_width              = content_w,
-            truncate_with_ellipsis = true,
-        }
 
         return HubCharts.chartCard{
             metrics = cm,
@@ -336,7 +328,7 @@ function M.show(opts)
             title   = data.is_average and _("Monthly Reading (Avg)") or _("Monthly Reading"),
             icon    = "clock",
             chart   = chart,
-            footer  = footer,
+            footer  = makeCaption(caption_str, content_w, SZ, false),
         }
     end
 
@@ -354,7 +346,6 @@ function M.show(opts)
         }
         if not chart then return nil end
 
-        local face_cap  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local books_str = string.format(N_("%s book", "%s books", data.total_books), Data.fmtCount(data.total_books))
         local caption_str = books_str
         if data.known_languages and data.known_languages > 0 then
@@ -363,22 +354,45 @@ function M.show(opts)
             caption_str = string.format("%s · %s", books_str, langs_str)
         end
 
-        local footer = UI.makeColoredText{
-            text                   = caption_str,
-            face                   = face_cap,
-            fgcolor                = SUIStyle.COLOR.text_primary,
-            bold                   = true,
-            max_width              = content_w,
-            truncate_with_ellipsis = true,
-        }
-
         return HubCharts.chartCard{
             metrics = cm,
             SZ      = SZ,
             title   = _("Languages"),
             icon    = "book",
             chart   = chart,
-            footer  = footer,
+            footer  = makeCaption(caption_str, content_w, SZ, false),
+        }
+    end
+
+    local function buildNationalitiesCard(cm, SZ)
+        local data = Data.getNationalities(selected_period)
+        if not data or #data.items == 0 then return nil end
+
+        local content_w = cm.content_w
+        local chart = HubCharts.horizontalBars{
+            w     = content_w,
+            h     = cm.plot_h,
+            SZ    = SZ,
+            items = data.items,
+            color = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+        }
+        if not chart then return nil end
+
+        local books_str = string.format(N_("%s book", "%s books", data.total_books), Data.fmtCount(data.total_books))
+        local caption_str = books_str
+        if data.known_countries and data.known_countries > 0 then
+            local cnt_str = string.format(N_("%d country", "%d countries", data.known_countries),
+                data.known_countries)
+            caption_str = string.format("%s · %s", books_str, cnt_str)
+        end
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Nationalities"),
+            icon    = "book",
+            chart   = chart,
+            footer  = makeCaption(caption_str, content_w, SZ, false),
         }
     end
 
@@ -443,29 +457,12 @@ function M.show(opts)
 
         local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
 
-        -- Helper to append a dedicated full-page chart card (no redundant outer heading).
-        local function appendChartPage(card)
-            if not card then return end
-            local page = VerticalGroup:new{
-                align = "left",
-                VerticalSpan:new{ width = cm.top_gap },
-                card,
-            }
-            page.force_new_page = true
-            blocks[#blocks + 1] = page
-        end
-
-        -- Page 2: Cumulative Pages
-        appendChartPage(buildCumulativePagesCard(cm, SZ))
-
-        -- Page 3: Books Completed
-        appendChartPage(buildBooksCompletedCard(cm, SZ))
-
-        -- Page 4: Monthly Reading
-        appendChartPage(buildMonthlyReadingCard(cm, SZ))
-
-        -- Page 5: Languages
-        appendChartPage(buildLanguagesCard(cm, SZ))
+        -- Page 2..6: dedicated full-page chart cards.
+        appendFullPageCard(blocks, cm.top_gap, buildCumulativePagesCard(cm, SZ), true)
+        appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), true)
+        appendFullPageCard(blocks, cm.top_gap, buildMonthlyReadingCard(cm, SZ), true)
+        appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), true)
+        appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), true)
 
         return blocks
     end
@@ -531,23 +528,13 @@ function M.show(opts)
             avg_str = string.format(_("Avg %.1f days"), avg)
         end
 
-        local face_cap = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
-        local footer = UI.makeColoredText{
-            text                   = avg_str,
-            face                   = face_cap,
-            fgcolor                = SUIStyle.COLOR.text_primary,
-            bold                   = true,
-            max_width              = cm.content_w,
-            truncate_with_ellipsis = true,
-        }
-
         return HubCharts.chartCard{
             metrics = cm,
             SZ      = SZ,
             title   = _("Streak Lengths"),
             icon    = "streak",
             chart   = chart,
-            footer  = footer,
+            footer  = makeCaption(avg_str, cm.content_w, SZ, false),
         }
     end
 
@@ -636,10 +623,9 @@ function M.show(opts)
         return blocks
     end
 
-    local function buildPlaceholderTab(ctx, card_w, SZ, title, icon, description)
-        local content_w = Frames.contentWidth(ctx.inner_w, SZ)
-        local face_body = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_BODY))
-        local summary   = Data.getSummary(selected_period)
+    local function buildEmptyTab(ctx, card_w, SZ, title, icon, description)
+        local content_w  = Frames.contentWidth(ctx.inner_w, SZ)
+        local face_body  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_BODY))
         local period_lbl = selected_period == "all" and _("All Time") or tostring(selected_period)
 
         local info = VerticalGroup:new{
@@ -651,14 +637,7 @@ function M.show(opts)
                 width   = content_w,
             },
             VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
-            UI.makeColoredText{
-                text      = string.format(_("Period: %s · %s active days"),
-                                period_lbl, Data.fmtCount(summary.active_days)),
-                face      = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL)),
-                fgcolor   = SUIStyle.COLOR.text_primary,
-                bold      = true,
-                max_width = content_w,
-            },
+            makeCaption(string.format(_("Period: %s"), period_lbl), content_w, SZ, false),
         }
 
         return {
@@ -668,13 +647,176 @@ function M.show(opts)
                     Frames.card{
                         w       = card_w,
                         SZ      = SZ,
-                        title   = _("Ready for next step"),
+                        title   = _("No data"),
                         icon    = icon,
                         content = info,
                     },
                 },
             },
         }
+    end
+
+    local function buildThisVsLastWeekCard(cm, SZ)
+        local data = Data.getThisVsLastWeek()
+        if not data then return nil end
+
+        local ink   = SUIStyle.accent(SUIStyle.COLOR.text_primary)
+        local chart = HubCharts.barChart{
+            w            = cm.content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.current_mins,
+            ghost        = data.previous_mins,
+            labels       = data.labels,
+            color        = ink,
+            minutes_axis = true,
+        }
+        if not chart then return nil end
+
+        local cap_str  = Data.fmtDuration(data.total_secs)
+        if data.delta_pct ~= nil then
+            local sign = data.delta_pct == 0 and "0%" or string.format("%+d%%", data.delta_pct)
+            cap_str = string.format(_("%s · %s vs last week"), cap_str, sign)
+        end
+
+        local footer = VerticalGroup:new{
+            align = "left",
+            HubCharts.barPairLegend{
+                SZ            = SZ,
+                primary_label = _("This week"),
+                ghost_label   = _("Last week"),
+                color         = ink,
+            },
+            VerticalSpan:new{ width = SZ(Screen:scaleBySize(4)) },
+            makeCaption(cap_str, cm.content_w, SZ, false),
+        }
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("This Week vs Last Week"),
+            icon    = "chart",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
+    local function buildByDayOfWeekCard(inner_w, body_h, SZ)
+        local data = Data.getByDayOfWeek(selected_period)
+        if not data then return nil end
+
+        local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ, { no_footer = true })
+        local chart = HubCharts.barChart{
+            w            = cm.content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            highlight    = data.highlight,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = 46,
+            minutes_axis = true,
+        }
+        if not chart then return nil end
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("By Day of Week"),
+            icon    = "calendar_select",
+            chart   = chart,
+            footer  = nil,
+        }
+    end
+
+    local function buildTimeOfDayCard(inner_w, body_h, SZ)
+        local data = Data.getTimeOfDay(selected_period)
+        if not data then return nil end
+
+        local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ, { no_footer = true })
+        local chart = HubCharts.barChart{
+            w            = cm.content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            highlight    = data.highlight,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = 18,
+            minutes_axis = true,
+        }
+        if not chart then return nil end
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Time of Day"),
+            icon    = "clock",
+            chart   = chart,
+            footer  = nil,
+        }
+    end
+
+    local function buildDailyDurationCard(inner_w, body_h, SZ)
+        local data = Data.getDailyDuration(selected_period)
+        if not data then return nil end
+
+        local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ, { compact_footer = true })
+        local chart = HubCharts.barChart{
+            w            = cm.content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            highlight    = data.highlight,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = 46,
+            integer_only = true,
+        }
+        if not chart then return nil end
+
+        local cap_str = string.format(_("Mean %s · Median %s"),
+            Data.fmtDuration(data.mean_secs),
+            Data.fmtDuration(data.median_secs))
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Daily Duration"),
+            icon    = "clock",
+            chart   = chart,
+            footer  = makeCaption(cap_str, cm.content_w, SZ, false),
+        }
+    end
+
+    local function buildHabitsBlocks(ctx, inner_w, card_w, body_h, SZ)
+        local is_all_time     = (selected_period == "all")
+        local is_current_year = (selected_period == current_year)
+        local blocks          = {}
+        local cm              = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
+
+        -- Page 1 (current year / All Time only): This Week vs Last Week.
+        if is_current_year or is_all_time then
+            appendFullPageCard(blocks, cm.top_gap, buildThisVsLastWeekCard(cm, SZ), false)
+        end
+
+        -- Page 2..4 (or 1..3 on past years): By Day of Week, Time of Day, Daily Duration.
+        appendFullPageCard(blocks, cm.top_gap, buildByDayOfWeekCard(inner_w, body_h, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildTimeOfDayCard(inner_w, body_h, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildDailyDurationCard(inner_w, body_h, SZ), false)
+
+        if #blocks == 0 then
+            return Frames.flow{
+                inner_w    = inner_w,
+                SZ         = SZ,
+                max_h      = body_h,
+                categories = buildEmptyTab(ctx, card_w, SZ,
+                    _("Reading Habits"), "chart",
+                    _("No reading activity recorded for this period.")),
+            }
+        end
+
+        return blocks
     end
 
     local function buildRootScreen(ctx)
@@ -694,16 +836,7 @@ function M.show(opts)
             return buildCalendarBlocks(ctx, inner_w, card_w, body_h, SZ)
         end
 
-        local categories = buildPlaceholderTab(ctx, card_w, SZ,
-            _("Reading Habits"), "chart",
-            _("Next steps: this week vs last week, weekly activity, time of day, weekdays and duration distribution."))
-
-        return Frames.flow{
-            inner_w    = inner_w,
-            SZ         = SZ,
-            max_h      = body_h,
-            categories = categories,
-        }
+        return buildHabitsBlocks(ctx, inner_w, card_w, body_h, SZ)
     end
 
     local portrait_w, portrait_h = UI.getPortraitDims()
@@ -729,6 +862,7 @@ function M.show(opts)
             end,
         },
         on_close = function()
+            cached_header = nil
             Data.clearCache()
             if opts.on_close then opts.on_close() end
         end,

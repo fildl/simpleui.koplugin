@@ -66,6 +66,40 @@ local function _niceScale(max_val, target_steps, integer_only)
     return top, step
 end
 
+-- Computes a clean human-readable scale for values expressed in minutes
+-- (steps from 0.5m / 1m / 2m up to 5m, 10m, 15m, 30m, 1h, 1.5h, 2h, ...).
+local function _niceMinutesScale(max_mins)
+    if not max_mins or max_mins <= 0 then return 60, 15 end
+    local candidates = { 0.5, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360 }
+    for _, step in ipairs(candidates) do
+        local top = math.ceil(max_mins / step) * step
+        if top / step <= 5 then
+            return top, step
+        end
+    end
+    local step = 60 * math.ceil((max_mins / 4) / 60)
+    return math.ceil(max_mins / step) * step, step
+end
+
+-- Formats a minute tick nicely: 0 -> "0", 0.5 -> "30s", 3 -> "3m", 60 -> "1h", 90 -> "1.5h".
+function HubCharts.fmtMinutesTick(mins)
+    if not mins or mins <= 0 then return "0" end
+    if mins < 1 then
+        return string.format("%ds", math.floor(mins * 60 + 0.5))
+    end
+    if mins < 60 then
+        if math.abs(mins - math.floor(mins + 0.5)) < 0.05 then
+            return string.format("%dm", math.floor(mins + 0.5))
+        end
+        return string.format("%.1fm", mins)
+    end
+    local h = mins / 60
+    if math.abs(h - math.floor(h + 0.5)) < 0.05 then
+        return string.format("%dh", math.floor(h + 0.5))
+    end
+    return string.format("%.1fh", h)
+end
+
 -- Compact Y-axis number formatter: 0 -> "0", 800 -> "800", 2500 -> "2.5k", 8000 -> "8k".
 local function _fmtAxisNum(v)
     if v >= 1000 then
@@ -122,6 +156,39 @@ local AREA_ALPHA  = 46   -- light grey/accent wash under primary curve (0-255)
 local GRID_ALPHA  = 38   -- faint horizontal grid lines
 local BASE_ALPHA  = 100  -- slightly stronger baseline
 
+-- Builds Y-axis tick TextWidgets from 0..y_max by y_step; returns labels,
+-- widest label width (y_gutter) and tallest label height (y_lbl_h).
+local function _buildYAxisTicks(y_max, y_step, y_fmt, face, lbl_color)
+    local y_labels = {}
+    local y_gutter = 0
+    local y_lbl_h  = 0
+    local tick_val = 0
+    while tick_val <= y_max + 0.0001 do
+        local tw = UI.makeColoredText{
+            text    = y_fmt(tick_val),
+            face    = face,
+            fgcolor = lbl_color,
+            padding = 0,
+        }
+        local sz = tw:getSize()
+        if sz.w > y_gutter then y_gutter = sz.w end
+        if sz.h > y_lbl_h then y_lbl_h = sz.h end
+        y_labels[#y_labels + 1] = { val = tick_val, widget = tw, w = sz.w, h = sz.h }
+        tick_val = tick_val + y_step
+    end
+    return y_labels, y_gutter, y_lbl_h
+end
+
+-- Paints horizontal grid lines (baseline stronger) and right-aligned Y-axis labels.
+local function _paintYAxisGrid(bb, y_labels, y_max, x, gx0, gy1, plot_w, plot_h, y_gutter, color)
+    for i, item in ipairs(y_labels) do
+        local ly = math.floor(gy1 - (y_max > 0 and (item.val / y_max) * plot_h or 0) + 0.5)
+        local alpha = (i == 1) and BASE_ALPHA or GRID_ALPHA
+        AAPaint.fillRect(bb, gx0, ly, plot_w, 1, color, alpha)
+        item.widget:paintTo(bb, x + y_gutter - item.w, ly - math.floor(item.h / 2))
+    end
+end
+
 --- Builds a Kograph-style cumulative area chart widget.
 --- opts:
 ---   w              number  — full widget width (px)
@@ -156,25 +223,7 @@ function HubCharts.areaChart(opts)
     end
 
     local y_max, y_step = _niceScale(peak, 4)
-
-    -- Build Y-axis tick label widgets and measure the left gutter width.
-    local y_labels = {}
-    local y_gutter = 0
-    local y_lbl_h  = 0
-    local tick_val = 0
-    while tick_val <= y_max + 0.001 do
-        local tw = UI.makeColoredText{
-            text    = _fmtAxisNum(tick_val),
-            face    = face_lbl,
-            fgcolor = lbl_color,
-            padding = 0,
-        }
-        local sz = tw:getSize()
-        if sz.w > y_gutter then y_gutter = sz.w end
-        if sz.h > y_lbl_h then y_lbl_h = sz.h end
-        y_labels[#y_labels + 1] = { val = tick_val, widget = tw, w = sz.w, h = sz.h }
-        tick_val = tick_val + y_step
-    end
+    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, _fmtAxisNum, face_lbl, lbl_color)
 
     -- Build X-axis tick label widgets.
     local x_labels = {}
@@ -240,12 +289,7 @@ function HubCharts.areaChart(opts)
         local gy1 = y + base_y
 
         -- 1. Horizontal grid lines & Y-axis labels.
-        for i, item in ipairs(y_labels) do
-            local ly = math.floor(gy1 - (y_max > 0 and (item.val / y_max) * plot_h or 0) + 0.5)
-            local alpha = (i == 1) and BASE_ALPHA or GRID_ALPHA
-            AAPaint.fillRect(bb, gx0, ly, plot_w, 1, color, alpha)
-            item.widget:paintTo(bb, x + y_gutter - item.w, ly - math.floor(item.h / 2))
-        end
+        _paintYAxisGrid(bb, y_labels, y_max, x, gx0, gy1, plot_w, plot_h, y_gutter, color)
 
         -- 2. Area fill under the primary curve (grouped horizontal spans per integer row
         --    height for minimal FFI overhead on e-ink).
@@ -301,8 +345,8 @@ function HubCharts.areaChart(opts)
             _strokeDashed(bb, shifted, cmp_w, compare_color, dash_len, gap_len, gx0, gy0 - 2, gx1, gy1 + 2)
         end
 
-        -- 4. Solid primary curve + endpoint dot.
-        if pn >= 4 then
+        -- 4. Solid primary curve + endpoint dot (also handles a single-day point).
+        if pn >= 2 then
             for i = 1, pn - 3, 2 do
                 AAPaint.strokeCapsule(
                     bb,
@@ -402,26 +446,32 @@ local MIN_VALUE_H   = 2    -- minimum visible height for a non-zero bar (px)
 
 --- Builds a clean vertical bar chart with rounded Y-axis ticks and horizontal
 --- grid lines (matching HubCharts.areaChart visual style).
+--- Supports single bars (`values`) or paired comparison bars (`values` + `ghost`,
+--- where `ghost` is drawn as a lighter twin immediately to the left of each bar).
 --- opts:
----   w          number    — full widget width (px)
----   h          number    — total chart height including X-axis labels (px)
----   SZ         fn        — SUIWindow scale function
----   values     number[]  — bar heights
----   labels     string[]  — X-axis labels (one per bar; "" to skip)
----   highlight  number|nil — 1-based bar index drawn at full alpha (nil = all full)
----   color      Blitbuffer color (primary ink)
----   y_fmt      fn(val)->string (optional Y-axis tick formatter)
----   y_steps    number (optional target tick intervals, default 4)
+---   w            number    — full widget width (px)
+---   h            number    — total chart height including X-axis labels (px)
+---   SZ           fn        — SUIWindow scale function
+---   values       number[]  — primary bar heights
+---   ghost        number[]|nil — optional comparison bar heights (left twin)
+---   labels       string[]  — X-axis labels (one per slot; "" to skip)
+---   highlight    number|nil — 1-based bar index drawn at full alpha (nil = all full)
+---   color        Blitbuffer color (primary ink)
+---   y_fmt        fn(val)->string (optional Y-axis tick formatter)
+---   y_steps      number (optional target tick intervals, default 4)
+---   integer_only bool (optional: force whole integer Y ticks)
+---   minutes_axis bool (optional: use human time ticks 15m/30m/1h/1.5h)
 function HubCharts.barChart(opts)
     local SZ        = opts.SZ or UI.SZ
     local w         = opts.w
     local total_h   = opts.h
     local values    = opts.values or {}
+    local ghost     = opts.ghost
     local labels    = opts.labels or {}
     local highlight = opts.highlight
     local color     = opts.color or SUIStyle.accent(SUIStyle.COLOR.text_primary)
     local lbl_color = UI.CLR_TEXT_SUB
-    local y_fmt     = opts.y_fmt or _fmtAxisNum
+    local y_fmt     = opts.y_fmt or (opts.minutes_axis and HubCharts.fmtMinutesTick or _fmtAxisNum)
 
     local n = #values
     if n == 0 then return nil end
@@ -431,28 +481,17 @@ function HubCharts.barChart(opts)
     local peak = 0
     for i = 1, n do
         if values[i] > peak then peak = values[i] end
+        if ghost and ghost[i] and ghost[i] > peak then peak = ghost[i] end
     end
 
-    local y_max, y_step = _niceScale(peak, opts.y_steps or 4, opts.integer_only)
-
-    -- Y-axis tick label widgets & gutter measurement.
-    local y_labels = {}
-    local y_gutter = 0
-    local y_lbl_h  = 0
-    local tick_val = 0
-    while tick_val <= y_max + 0.0001 do
-        local tw = UI.makeColoredText{
-            text    = y_fmt(tick_val),
-            face    = face_lbl,
-            fgcolor = lbl_color,
-            padding = 0,
-        }
-        local sz = tw:getSize()
-        if sz.w > y_gutter then y_gutter = sz.w end
-        if sz.h > y_lbl_h then y_lbl_h = sz.h end
-        y_labels[#y_labels + 1] = { val = tick_val, widget = tw, w = sz.w, h = sz.h }
-        tick_val = tick_val + y_step
+    local y_max, y_step
+    if opts.minutes_axis then
+        y_max, y_step = _niceMinutesScale(peak)
+    else
+        y_max, y_step = _niceScale(peak, opts.y_steps or 4, opts.integer_only)
     end
+
+    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, y_fmt, face_lbl, lbl_color)
 
     -- X-axis label widgets.
     local x_labels = {}
@@ -486,10 +525,30 @@ function HubCharts.barChart(opts)
     local base_y = plot_y + plot_h
 
     -- Bar geometry distributed evenly across plot_w.
-    local slot_w = plot_w / n
-    local max_bw = SZ(Screen:scaleBySize(opts.max_bar_w or 38))
-    local bar_w  = math.max(3, math.min(max_bw, math.floor(slot_w * 0.66)))
+    local slot_w   = plot_w / n
+    local pair_gap = ghost and math.max(2, SZ(Screen:scaleBySize(3))) or 0
+    local max_bw   = SZ(Screen:scaleBySize(opts.max_bar_w or (ghost and 22 or 38)))
+    local bar_w
+    if ghost then
+        bar_w = math.max(3, math.min(max_bw, math.floor((slot_w * 0.72 - pair_gap) / 2)))
+    else
+        bar_w = math.max(3, math.min(max_bw, math.floor(slot_w * 0.66)))
+    end
     local radius = math.min(BAR_RADIUS, math.floor(bar_w / 2))
+
+    local function drawBar(bb, bx, gy1, val, alpha)
+        if not val or val <= 0 or y_max <= 0 then return end
+        local bh = math.max(MIN_VALUE_H, math.floor((val / y_max) * plot_h + 0.5))
+        if bh > plot_h then bh = plot_h end
+        local by = gy1 - bh
+        if radius > 0 and bh >= 2 * radius then
+            if not AAPaint.fillRoundedRect(bb, bx, by, bar_w, bh, radius, color, alpha) then
+                AAPaint.fillRect(bb, bx, by, bar_w, bh, color, alpha)
+            end
+        else
+            AAPaint.fillRect(bb, bx, by, bar_w, bh, color, alpha)
+        end
+    end
 
     local widget = WidgetContainer:new{}
     widget.dimen = Geom:new{ w = w, h = base_y + x_gap + x_lbl_h }
@@ -505,31 +564,21 @@ function HubCharts.barChart(opts)
         local gy1 = y + base_y
 
         -- 1. Horizontal grid lines & Y-axis labels.
-        for i, item in ipairs(y_labels) do
-            local ly = math.floor(gy1 - (y_max > 0 and (item.val / y_max) * plot_h or 0) + 0.5)
-            local alpha = (i == 1) and BASE_ALPHA or GRID_ALPHA
-            AAPaint.fillRect(bb, gx0, ly, plot_w, 1, color, alpha)
-            item.widget:paintTo(bb, x + y_gutter - item.w, ly - math.floor(item.h / 2))
-        end
+        _paintYAxisGrid(bb, y_labels, y_max, x, gx0, gy1, plot_w, plot_h, y_gutter, color)
 
-        -- 2. Vertical bars & X-axis labels.
+        -- 2. Vertical bars (single or paired) & X-axis labels.
         local lx_y = gy1 + x_gap
+        local pair_w = ghost and (2 * bar_w + pair_gap) or bar_w
         for i = 1, n do
             local cx = gx0 + (i - 0.5) * slot_w
-            local v  = values[i]
-            if v and v > 0 and y_max > 0 then
-                local bh = math.max(MIN_VALUE_H, math.floor((v / y_max) * plot_h + 0.5))
-                if bh > plot_h then bh = plot_h end
+            if ghost then
+                local left_x = math.floor(cx - pair_w / 2 + 0.5)
+                drawBar(bb, left_x, gy1, ghost[i], 90)
+                drawBar(bb, left_x + bar_w + pair_gap, gy1, values[i], 255)
+            else
                 local bx    = math.floor(cx - bar_w / 2 + 0.5)
-                local by    = gy1 - bh
                 local alpha = (not highlight or i == highlight) and 255 or BAR_DIM_ALPHA
-                if radius > 0 and bh >= 2 * radius then
-                    if not AAPaint.fillRoundedRect(bb, bx, by, bar_w, bh, radius, color, alpha) then
-                        AAPaint.fillRect(bb, bx, by, bar_w, bh, color, alpha)
-                    end
-                else
-                    AAPaint.fillRect(bb, bx, by, bar_w, bh, color, alpha)
-                end
+                drawBar(bb, bx, gy1, values[i], alpha)
             end
 
             local lbl = x_labels[i]
@@ -549,6 +598,52 @@ function HubCharts.barChart(opts)
     end
 
     return widget
+end
+
+--- Builds a compact horizontal swatch legend for paired bar charts:
+---   ■ Primary label    □ Ghost label
+function HubCharts.barPairLegend(opts)
+    local SZ     = opts.SZ or UI.SZ
+    local color  = opts.color or SUIStyle.accent(SUIStyle.COLOR.text_primary)
+    local face   = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_CAPTION))
+    local sw_sz  = SZ(Screen:scaleBySize(10))
+    local sw_r   = SZ(Screen:scaleBySize(2))
+    local gap_sm = SZ(Screen:scaleBySize(6))
+    local gap_lg = SZ(Screen:scaleBySize(16))
+
+    local function boxSwatch(alpha)
+        local sw = Widget:new{ dimen = Geom:new{ w = sw_sz, h = sw_sz } }
+        function sw:getSize() return self.dimen end
+        function sw:paintTo(bb, x, y)
+            self.dimen.x, self.dimen.y = x, y
+            if not AAPaint.fillRoundedRect(bb, x, y, sw_sz, sw_sz, sw_r, color, alpha) then
+                AAPaint.fillRect(bb, x, y, sw_sz, sw_sz, color, alpha)
+            end
+        end
+        return sw
+    end
+
+    return HorizontalGroup:new{
+        align = "center",
+        boxSwatch(255),
+        HorizontalSpan:new{ width = gap_sm },
+        UI.makeColoredText{
+            text    = opts.primary_label,
+            face    = face,
+            fgcolor = SUIStyle.COLOR.text_primary,
+            bold    = true,
+            padding = 0,
+        },
+        HorizontalSpan:new{ width = gap_lg },
+        boxSwatch(90),
+        HorizontalSpan:new{ width = gap_sm },
+        UI.makeColoredText{
+            text    = opts.ghost_label,
+            face    = face,
+            fgcolor = UI.CLR_TEXT_SUB,
+            padding = 0,
+        },
+    }
 end
 
 -- ---------------------------------------------------------------------------
@@ -574,10 +669,13 @@ function HubCharts.chartCardMetrics(inner_w, body_h, SZ, opts)
     local title_face = Font:getFace(SUIStyle.FACE_BOLD, SZ(SUIStyle.FS_TITLE))
     local title_h    = math.max(SZ(Screen:scaleBySize(26)), SUIStyle.faceHeight(title_face))
 
-    -- Reserve a uniform footer band (legend + 2 lines by default; 1 line when compact).
+    -- Reserve a uniform footer band (legend + 2 lines by default; 1 line when compact; 0 when no_footer).
     local cap_face = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
     local footer_h
-    if opts.compact_footer then
+    if opts.no_footer then
+        footer_h   = 0
+        footer_gap = 0
+    elseif opts.compact_footer then
         footer_h = SUIStyle.faceHeight(cap_face) + SZ(Screen:scaleBySize(2))
     else
         footer_h = SZ(Screen:scaleBySize(16)) + 2 * SUIStyle.faceHeight(cap_face) + SZ(Screen:scaleBySize(6))
@@ -1009,6 +1107,137 @@ function HubCharts.calendarLegend(opts)
     end
 
     return row
+end
+
+-- ---------------------------------------------------------------------------
+-- Ranked horizontal bar chart (Author Nationalities)
+-- ---------------------------------------------------------------------------
+
+--- Builds a ranked horizontal bar chart fitted inside `w x h`:
+---   Label (left) | rounded horizontal bar | integer count (right)
+--- Top non-unknown bar is drawn in full ink; others in medium ink; unknown
+--- items get the faint outlined style matching Languages.
+--- opts: { w, h, SZ, items = { { label, count, is_unknown }, ... }, color }
+function HubCharts.horizontalBars(opts)
+    local SZ    = opts.SZ or UI.SZ
+    local w     = opts.w
+    local h     = opts.h
+    local items = opts.items or {}
+    local color = opts.color or SUIStyle.accent(SUIStyle.COLOR.text_primary)
+    local n     = #items
+    if n == 0 then return nil end
+
+    local face_lbl = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+    local face_val = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+
+    local peak = 1
+    local max_lbl_w, max_val_w = 0, 0
+    local max_lbl_cap = math.floor(w * 0.36)
+
+    for i, it in ipairs(items) do
+        if it.count > peak then peak = it.count end
+        local lw = UI.makeColoredText{
+            text    = it.label,
+            face    = face_lbl,
+            fgcolor = SUIStyle.COLOR.text_primary,
+            bold    = (i == 1 and not it.is_unknown),
+            padding = 0,
+        }
+        local vw = UI.makeColoredText{
+            text    = tostring(it.count),
+            face    = face_val,
+            fgcolor = SUIStyle.COLOR.text_primary,
+            bold    = true,
+            padding = 0,
+        }
+        local lsz, vsz = lw:getSize(), vw:getSize()
+        if lsz.w > max_lbl_w then max_lbl_w = lsz.w end
+        if vsz.w > max_val_w then max_val_w = vsz.w end
+        lw:free()
+        vw:free()
+    end
+
+    local lbl_w   = math.min(max_lbl_w, max_lbl_cap)
+    local val_w   = max_val_w
+    local gap_l   = SZ(Screen:scaleBySize(10))
+    local gap_r   = SZ(Screen:scaleBySize(10))
+    local bar_max = math.max(30, w - lbl_w - gap_l - gap_r - val_w)
+
+    local row_gap = SZ(Screen:scaleBySize(8))
+    local row_h   = math.min(
+        SZ(Screen:scaleBySize(38)),
+        math.max(SZ(Screen:scaleBySize(22)), math.floor((h - (n - 1) * row_gap) / n))
+    )
+    local bar_h   = math.max(SZ(Screen:scaleBySize(12)), math.min(SZ(Screen:scaleBySize(20)), math.floor(row_h * 0.58)))
+    local bar_r   = math.min(SZ(Screen:scaleBySize(5)), math.floor(bar_h / 2))
+    local min_bw  = SZ(Screen:scaleBySize(6))
+
+    local rows = VerticalGroup:new{ align = "left" }
+    for i, it in ipairs(items) do
+        if i > 1 then
+            rows[#rows + 1] = VerticalSpan:new{ width = row_gap }
+        end
+
+        local is_top = (i == 1 and not it.is_unknown)
+        local lbl_tw = UI.makeColoredText{
+            text                   = it.label,
+            face                   = face_lbl,
+            fgcolor                = it.is_unknown and UI.CLR_TEXT_SUB or SUIStyle.COLOR.text_primary,
+            bold                   = is_top,
+            max_width              = lbl_w,
+            truncate_with_ellipsis = true,
+            padding                = 0,
+        }
+
+        local bw = it.count > 0 and math.max(min_bw, math.floor((it.count / peak) * bar_max + 0.5)) or 0
+        local alpha    = it.is_unknown and UNKNOWN_ALPHA or (is_top and 255 or 150)
+        local outlined = it.is_unknown == true
+
+        local bar_wgt = Widget:new{ dimen = Geom:new{ w = bar_max, h = row_h } }
+        function bar_wgt:getSize() return self.dimen end
+        function bar_wgt:paintTo(bb, x, y)
+            self.dimen.x, self.dimen.y = x, y
+            if bw > 0 then
+                local by = y + math.floor((row_h - bar_h) / 2)
+                _paintSwatchRect(bb, x, by, bw, bar_h, math.min(bar_r, math.floor(bw / 2)),
+                    color, alpha, outlined)
+            end
+        end
+
+        local val_tw = UI.makeColoredText{
+            text    = tostring(it.count),
+            face    = face_val,
+            fgcolor = it.is_unknown and UI.CLR_TEXT_SUB or SUIStyle.COLOR.text_primary,
+            bold    = not it.is_unknown,
+            padding = 0,
+        }
+
+        rows[#rows + 1] = HorizontalGroup:new{
+            align = "center",
+            LeftContainer:new{
+                dimen = Geom:new{ w = lbl_w, h = row_h },
+                lbl_tw,
+            },
+            HorizontalSpan:new{ width = gap_l },
+            bar_wgt,
+            HorizontalSpan:new{ width = gap_r },
+            RightContainer:new{
+                dimen = Geom:new{ w = val_w, h = row_h },
+                val_tw,
+            },
+        }
+    end
+
+    local container = WidgetContainer:new{
+        dimen = Geom:new{ w = w, h = h },
+        [1]   = rows,
+    }
+    function container:getSize() return self.dimen end
+    function container:paintTo(bb, x, y)
+        self.dimen.x, self.dimen.y = x, y
+        rows:paintTo(bb, x, y)
+    end
+    return container
 end
 
 return HubCharts

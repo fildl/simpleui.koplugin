@@ -41,6 +41,11 @@ local function _dayToNoon(day_str)
     return os.time{ year = y, month = m, day = d, hour = 12 }
 end
 
+-- Converts Lua wday (1=Sun..7=Sat) to Monday-first weekday (1=Mon..7=Sun).
+local function _monWeekday(wday)
+    return (wday == 1) and 7 or (wday - 1)
+end
+
 -- Inclusive calendar days between two "YYYY-MM-DD" strings (>= 1 when valid).
 local function _inclusiveDays(start_str, end_str)
     local t1 = _dayToNoon(start_str)
@@ -48,6 +53,98 @@ local function _inclusiveDays(start_str, end_str)
     if not (t1 and t2) then return 0 end
     if t2 < t1 then return 1 end
     return math.floor((t2 - t1) / 86400 + 0.5) + 1
+end
+
+-- Resolves the inclusive calendar span (span_start, span_end) and optional year
+-- prefix ("YYYY-") for `period` ("all" or integer year). Returns nil when empty.
+local function _periodDateSpan(ledger, period)
+    if not ledger or #ledger.list == 0 then return nil end
+    local today_str    = os.date("%Y-%m-%d")
+    local current_year = tonumber(os.date("%Y"))
+
+    if period == "all" then
+        local first_day = ledger.list[1].day
+        local last_day  = ledger.list[#ledger.list].day
+        if today_str > last_day then last_day = today_str end
+        return first_day, last_day, nil
+    end
+
+    local y = tonumber(period) or current_year
+    local prefix = string.format("%04d-", y)
+    local first_in_year = nil
+    for _, e in ipairs(ledger.list) do
+        if e.day:sub(1, 5) == prefix then
+            first_in_year = e.day
+            break
+        end
+    end
+    if not first_in_year then return nil, nil, prefix end
+
+    -- If reading history already existed before this year, span starts Jan 1;
+    -- for the very first tracked year, span starts on the first recorded day.
+    local min_overall_year = ledger:yearRange()
+    local span_start = (min_overall_year and y > min_overall_year)
+        and string.format("%04d-01-01", y)
+        or first_in_year
+    local span_end = (y == current_year)
+        and (today_str >= span_start and today_str or span_start)
+        or string.format("%04d-12-31", y)
+    return span_start, span_end, prefix
+end
+
+-- Iterates countable Finished books for `period` ("all" or integer year),
+-- honouring `exclude_from_goals` and `manualInAllTime()`. Calls `fn(book, count)`.
+local function _iterFinishedBooks(period, fn)
+    local books
+    local manual_all = true
+    if period == "all" then
+        books = Finished.getFinishedBooks()
+        manual_all = SUISettings.FinishedBooks and SUISettings.FinishedBooks.manualInAllTime()
+    else
+        local y = tonumber(period) or tonumber(os.date("%Y"))
+        books = Finished.getFinishedBooks(y)
+    end
+    if not books then return 0 end
+
+    local total = 0
+    for _, book in ipairs(books) do
+        if not book.exclude_from_goals and (manual_all or not book.manual) then
+            local c = book.count or 1
+            total = total + c
+            fn(book, c)
+        end
+    end
+    return total
+end
+
+-- Sorts known `{ label, count, is_unknown = false }` entries descending by count
+-- (ties alphabetical), caps at `max_known - 1` + "Other", and appends "Unknown" last.
+local function _rankBuckets(known, unknown_count, max_known)
+    table.sort(known, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        return a.label < b.label
+    end)
+
+    local known_count = #known
+    local items = {}
+    if #known > max_known then
+        for i = 1, max_known - 1 do
+            items[#items + 1] = known[i]
+        end
+        local other_cnt = 0
+        for i = max_known, #known do
+            other_cnt = other_cnt + known[i].count
+        end
+        items[#items + 1] = { label = _("Other"), count = other_cnt, is_unknown = false }
+    else
+        items = known
+    end
+
+    if unknown_count > 0 then
+        items[#items + 1] = { label = _("Unknown"), count = unknown_count, is_unknown = true }
+    end
+
+    return items, known_count
 end
 
 --- Returns available period options for the dropdown:
@@ -155,7 +252,6 @@ function Data.getSummary(period)
     if _cache[key] then return _cache[key] end
 
     local ledger       = _getLedger()
-    local today_str    = os.date("%Y-%m-%d")
     local current_year = tonumber(os.date("%Y"))
 
     local total_secs    = 0
@@ -165,46 +261,22 @@ function Data.getSummary(period)
     local books_finished = 0
 
     if ledger and #ledger.list > 0 then
-        local min_overall_year, max_overall_year = ledger:yearRange()
+        local span_start, span_end = _periodDateSpan(ledger, period)
+        if span_start and span_end then
+            calendar_days = _inclusiveDays(span_start, span_end)
+        end
 
         if period == "all" then
+            local min_overall_year, max_overall_year = ledger:yearRange()
             total_secs  = ledger:totalSeconds()
             active_days = #ledger.list
             for y = min_overall_year, max_overall_year do
                 total_pages = total_pages + (ledger:pagesInYear(y) or 0)
             end
-            local first_day = ledger.list[1].day
-            local last_day  = ledger.list[#ledger.list].day
-            if today_str > last_day then last_day = today_str end
-            calendar_days = _inclusiveDays(first_day, last_day)
         else
             local y = tonumber(period) or current_year
             active_days, total_secs = ledger:yearTotals(y)
             total_pages = ledger:pagesInYear(y) or 0
-
-            local prefix = string.format("%04d-", y)
-            local first_in_year = nil
-            for _, e in ipairs(ledger.list) do
-                if e.day:sub(1, 5) == prefix then
-                    first_in_year = e.day
-                    break
-                end
-            end
-
-            if first_in_year then
-                -- If reading history already existed before this year, span starts Jan 1;
-                -- for the very first tracked year, span starts on the first recorded day.
-                local span_start = (min_overall_year and y > min_overall_year)
-                    and string.format("%04d-01-01", y)
-                    or first_in_year
-                local span_end
-                if y == current_year then
-                    span_end = today_str >= span_start and today_str or span_start
-                else
-                    span_end = string.format("%04d-12-31", y)
-                end
-                calendar_days = _inclusiveDays(span_start, span_end)
-            end
         end
     end
 
@@ -313,7 +385,7 @@ end
 ---   calendar_days   number
 function Data.getCumulativePages(period)
     local key = "cum_pages_" .. tostring(period)
-    if _cache[key] then return _cache[key] end
+    if _cache[key] ~= nil then return _cache[key] or nil end
 
     local ledger = _getLedger()
     if not ledger or #ledger.list == 0 then
@@ -435,11 +507,8 @@ end
 --- Returns bar-chart data for Books Completed in `period` ("all" or year):
 ---   values          number[]
 ---   labels          string[]
----   value_labels    string[]
 ---   highlight       number|nil  -- 1-based bar index to highlight (nil = all full ink)
 ---   total           number      -- total finished books counted in period
----   best_label      string|nil  -- display label of the highest bucket
----   best_value      number
 ---   truncated_years boolean     -- true when All Time spans > 14 years (shows last 12)
 function Data.getBooksCompleted(period)
     local key = "books_completed_" .. tostring(period)
@@ -449,29 +518,23 @@ function Data.getBooksCompleted(period)
     local current_year = now.year
     local months_short = DateNames.monthShort()
 
-    local values, labels, value_labels = {}, {}, {}
+    local values, labels = {}, {}
     local highlight = nil
     local total = 0
-    local best_label, best_value = nil, 0
     local truncated_years = false
 
     if period == "all" then
-        local manual_all = SUISettings.FinishedBooks and SUISettings.FinishedBooks.manualInAllTime()
         local by_year = {}
         local min_y, max_y = nil, nil
 
-        for _, book in ipairs(Finished.getFinishedBooks()) do
-            if not book.exclude_from_goals and (manual_all or not book.manual) then
-                local c = book.count or 1
-                total = total + c
-                local y = book.year
-                if y then
-                    by_year[y] = (by_year[y] or 0) + c
-                    if not min_y or y < min_y then min_y = y end
-                    if not max_y or y > max_y then max_y = y end
-                end
+        total = _iterFinishedBooks("all", function(book, c)
+            local y = book.year
+            if y then
+                by_year[y] = (by_year[y] or 0) + c
+                if not min_y or y < min_y then min_y = y end
+                if not max_y or y > max_y then max_y = y end
             end
-        end
+        end)
 
         if total <= 0 or not min_y then
             _cache[key] = false
@@ -490,31 +553,21 @@ function Data.getBooksCompleted(period)
         local short_lbl = span > 8
         for y = start_y, max_y do
             local idx = #values + 1
-            local v   = by_year[y] or 0
-            values[idx]       = v
-            labels[idx]       = short_lbl and string.format("'%02d", y % 100) or tostring(y)
-            value_labels[idx] = v > 0 and tostring(v) or ""
+            values[idx] = by_year[y] or 0
+            labels[idx] = short_lbl and string.format("'%02d", y % 100) or tostring(y)
             if y == current_year then highlight = idx end
-            if v > best_value then
-                best_value = v
-                best_label = tostring(y)
-            end
         end
     else
         local y = tonumber(period) or current_year
         local counts = {}
         for m = 1, 12 do counts[m] = 0 end
 
-        for _, book in ipairs(Finished.getFinishedBooks(y)) do
-            if not book.exclude_from_goals then
-                local c = book.count or 1
-                total = total + c
-                local _, m = Finished.parseStamp(book.date_finished)
-                if m and m >= 1 and m <= 12 then
-                    counts[m] = counts[m] + c
-                end
+        total = _iterFinishedBooks(y, function(book, c)
+            local _, m = Finished.parseStamp(book.date_finished)
+            if m and m >= 1 and m <= 12 then
+                counts[m] = counts[m] + c
             end
-        end
+        end)
 
         if total <= 0 then
             _cache[key] = false
@@ -522,14 +575,8 @@ function Data.getBooksCompleted(period)
         end
 
         for m = 1, 12 do
-            local v = counts[m]
-            values[m]       = v
-            labels[m]       = months_short[m]:lower()
-            value_labels[m] = v > 0 and tostring(v) or ""
-            if v > best_value then
-                best_value = v
-                best_label = months_short[m]
-            end
+            values[m] = counts[m]
+            labels[m] = months_short[m]:lower()
         end
         if y == current_year then highlight = now.month end
     end
@@ -537,11 +584,8 @@ function Data.getBooksCompleted(period)
     local res = {
         values          = values,
         labels          = labels,
-        value_labels    = value_labels,
         highlight       = highlight,
         total           = total,
-        best_label      = best_label,
-        best_value      = best_value,
         truncated_years = truncated_years,
     }
     _cache[key] = res
@@ -707,15 +751,78 @@ local function _normalizeLanguage(raw)
     return _LANG_NAMES[primary] or _LANG_NAMES[low] or primary:upper()
 end
 
--- Reads language lookup maps once per session from:
---   1. statistics.sqlite3 (by md5 and lower(title))
---   2. bookinfo_cache.sqlite3 (by filepath and lower(title)) as automatic
---      fallback for books marked Finished without reading sessions in stats DB.
+-- Extracts the first clean non-empty tag from a newline-delimited keywords string.
+local function _firstCleanTag(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    for line in (raw .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed ~= "" and not trimmed:match("^PLUGBOARD TEMPLATE ERROR") then
+            return trimmed
+        end
+    end
+    return nil
+end
+
+-- Reads both language and keyword lookup maps from CoverBrowser's
+-- bookinfo_cache.sqlite3 in a single read-only pass per window session.
+local function _getBookInfoCacheMaps()
+    if _cache.bookinfo_maps ~= nil then return _cache.bookinfo_maps end
+    local maps = {
+        lang_by_path = {}, lang_by_title = {},
+        kw_by_path   = {}, kw_by_title   = {},
+    }
+
+    pcall(function()
+        local SQ3 = require("lua-ljsqlite3/init")
+        local lfs = require("libs/libkoreader-lfs")
+        local ds  = require("datastorage")
+        local cache_path = ds:getSettingsDir() .. "/bookinfo_cache.sqlite3"
+        if lfs.attributes(cache_path, "mode") ~= "file" then return end
+        local bconn = SQ3.open(cache_path, "ro")
+        if not bconn then return end
+        pcall(function()
+            bconn:exec("PRAGMA busy_timeout = 2000;")
+            local stmt = bconn:prepare(
+                "SELECT directory, filename, title, language, keywords FROM bookinfo " ..
+                "WHERE (language IS NOT NULL AND language != '') OR (keywords IS NOT NULL AND keywords != '')"
+            )
+            if stmt then
+                for row in stmt:rows() do
+                    local dir   = type(row[1]) == "string" and row[1] or nil
+                    local fname = type(row[2]) == "string" and row[2] or nil
+                    local title = type(row[3]) == "string" and row[3]:lower() or nil
+                    local fp    = (dir and fname) and ((dir:sub(-1) == "/") and (dir .. fname) or (dir .. "/" .. fname)) or nil
+
+                    local lang = _normalizeLanguage(row[4])
+                    if lang then
+                        if fp and not maps.lang_by_path[fp] then maps.lang_by_path[fp] = lang end
+                        if title and title ~= "" and not maps.lang_by_title[title] then maps.lang_by_title[title] = lang end
+                    end
+
+                    local kw = _firstCleanTag(row[5])
+                    if kw then
+                        if fp and not maps.kw_by_path[fp] then maps.kw_by_path[fp] = kw end
+                        if title and title ~= "" and not maps.kw_by_title[title] then maps.kw_by_title[title] = kw end
+                    end
+                end
+                stmt:close()
+            end
+        end)
+        pcall(bconn.close, bconn)
+    end)
+
+    _cache.bookinfo_maps = maps
+    return maps
+end
+
+-- Reads language lookup maps once per session from statistics.sqlite3 (by md5
+-- and lower(title)) merged with the shared bookinfo_cache.sqlite3 pass.
 local function _getBookLanguageMaps()
     if _cache.book_lang_maps ~= nil then
         return _cache.book_lang_maps.by_md5, _cache.book_lang_maps.by_path, _cache.book_lang_maps.by_title
     end
-    local by_md5, by_path, by_title = {}, {}, {}
+    local bi = _getBookInfoCacheMaps()
+    local by_md5, by_title = {}, {}
 
     local conn = Config.openStatsDB()
     if conn then
@@ -741,44 +848,12 @@ local function _getBookLanguageMaps()
         pcall(conn.close, conn)
     end
 
-    -- Fallback: CoverBrowser's bookinfo_cache.sqlite3 (read-only short query).
-    pcall(function()
-        local SQ3 = require("lua-ljsqlite3/init")
-        local lfs = require("libs/libkoreader-lfs")
-        local ds  = require("datastorage")
-        local cache_path = ds:getSettingsDir() .. "/bookinfo_cache.sqlite3"
-        if lfs.attributes(cache_path, "mode") ~= "file" then return end
-        local bconn = SQ3.open(cache_path, "ro")
-        if not bconn then return end
-        pcall(function()
-            bconn:exec("PRAGMA busy_timeout = 2000;")
-            local stmt = bconn:prepare(
-                "SELECT directory, filename, title, language FROM bookinfo WHERE language IS NOT NULL AND language != ''"
-            )
-            if stmt then
-                for row in stmt:rows() do
-                    local lang = _normalizeLanguage(row[4])
-                    if lang then
-                        local dir   = type(row[1]) == "string" and row[1] or nil
-                        local fname = type(row[2]) == "string" and row[2] or nil
-                        local title = type(row[3]) == "string" and row[3]:lower() or nil
-                        if dir and fname then
-                            local fp = (dir:sub(-1) == "/") and (dir .. fname) or (dir .. "/" .. fname)
-                            if not by_path[fp] then by_path[fp] = lang end
-                        end
-                        if title and title ~= "" and not by_title[title] then
-                            by_title[title] = lang
-                        end
-                    end
-                end
-                stmt:close()
-            end
-        end)
-        pcall(bconn.close, bconn)
-    end)
+    for title, lang in pairs(bi.lang_by_title) do
+        if not by_title[title] then by_title[title] = lang end
+    end
 
-    _cache.book_lang_maps = { by_md5 = by_md5, by_path = by_path, by_title = by_title }
-    return by_md5, by_path, by_title
+    _cache.book_lang_maps = { by_md5 = by_md5, by_path = bi.lang_by_path, by_title = by_title }
+    return by_md5, bi.lang_by_path, by_title
 end
 
 --- Returns language breakdown for Finished books in `period` ("all" or year):
@@ -789,50 +864,29 @@ function Data.getLanguages(period)
     local key = "languages_" .. tostring(period)
     if _cache[key] ~= nil then return _cache[key] or nil end
 
-    local books
-    local manual_all = true
-    if period == "all" then
-        books = Finished.getFinishedBooks()
-        manual_all = SUISettings.FinishedBooks and SUISettings.FinishedBooks.manualInAllTime()
-    else
-        local y = tonumber(period) or tonumber(os.date("%Y"))
-        books = Finished.getFinishedBooks(y)
-    end
-
-    if not books or #books == 0 then
-        _cache[key] = false
-        return nil
-    end
-
     local by_md5, by_path, by_title = _getBookLanguageMaps()
     local counts = {}
     local unknown_count = 0
-    local total_books = 0
 
-    for _, book in ipairs(books) do
-        if not book.exclude_from_goals and (manual_all or not book.manual) then
-            local c = book.count or 1
-            total_books = total_books + c
-
-            local lang = nil
-            if type(book.md5) == "string" and book.md5 ~= "" then
-                local base_md5 = book.md5:gsub("#%d+$", "")
-                lang = by_md5[base_md5]
-            end
-            if not lang and type(book.filepath) == "string" and book.filepath ~= "" then
-                lang = by_path[book.filepath]
-            end
-            if not lang and type(book.title) == "string" and book.title ~= "" then
-                lang = by_title[book.title:lower()]
-            end
-
-            if lang then
-                counts[lang] = (counts[lang] or 0) + c
-            else
-                unknown_count = unknown_count + c
-            end
+    local total_books = _iterFinishedBooks(period, function(book, c)
+        local lang = nil
+        if type(book.md5) == "string" and book.md5 ~= "" then
+            local base_md5 = book.md5:gsub("#%d+$", "")
+            lang = by_md5[base_md5]
         end
-    end
+        if not lang and type(book.filepath) == "string" and book.filepath ~= "" then
+            lang = by_path[book.filepath]
+        end
+        if not lang and type(book.title) == "string" and book.title ~= "" then
+            lang = by_title[book.title:lower()]
+        end
+
+        if lang then
+            counts[lang] = (counts[lang] or 0) + c
+        else
+            unknown_count = unknown_count + c
+        end
+    end)
 
     if total_books <= 0 then
         _cache[key] = false
@@ -843,33 +897,7 @@ function Data.getLanguages(period)
     for lang, cnt in pairs(counts) do
         known[#known + 1] = { label = lang, count = cnt, is_unknown = false }
     end
-    table.sort(known, function(a, b)
-        if a.count ~= b.count then return a.count > b.count end
-        return a.label < b.label
-    end)
-
-    local known_languages = #known
-
-    -- Cap displayed known languages at 5 + "Other" so the list always fits cleanly.
-    local MAX_KNOWN = 6
-    local items = {}
-    if #known > MAX_KNOWN then
-        for i = 1, MAX_KNOWN - 1 do
-            items[#items + 1] = known[i]
-        end
-        local other_cnt = 0
-        for i = MAX_KNOWN, #known do
-            other_cnt = other_cnt + known[i].count
-        end
-        items[#items + 1] = { label = _("Other"), count = other_cnt, is_unknown = false }
-    else
-        items = known
-    end
-
-    -- Unknown is always placed last.
-    if unknown_count > 0 then
-        items[#items + 1] = { label = _("Unknown"), count = unknown_count, is_unknown = true }
-    end
+    local items, known_languages = _rankBuckets(known, unknown_count, 6)
 
     for _, item in ipairs(items) do
         item.pct = math.floor((item.count / total_books) * 100 + 0.5)
@@ -922,8 +950,10 @@ function Data.getYearlyCalendar(year)
 
     local max_secs = 0
     local best_month, best_day = nil, nil
+    local dims = {}
     for m = 1, 12 do
         local dim = os.date("*t", os.time{ year = year, month = m + 1, day = 0, hour = 12 }).day
+        dims[m] = dim
         for d = 1, dim do
             local day_key = string.format("%04d-%02d-%02d", year, m, d)
             local s = daily[day_key] or 0
@@ -939,8 +969,8 @@ function Data.getYearlyCalendar(year)
     local months = {}
     for m = 1, 12 do
         local first_t  = os.date("*t", os.time{ year = year, month = m, day = 1, hour = 12 })
-        local first_wd = (first_t.wday == 1) and 7 or (first_t.wday - 1) -- 1=Mon..7=Sun
-        local dim      = os.date("*t", os.time{ year = year, month = m + 1, day = 0, hour = 12 }).day
+        local first_wd = _monWeekday(first_t.wday)
+        local dim      = dims[m]
         local levels   = {}
         for d = 1, dim do
             local day_key = string.format("%04d-%02d-%02d", year, m, d)
@@ -1068,6 +1098,402 @@ function Data.getStreakHistogram(period)
     }
     _cache[key] = hist
     return hist
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 7: This Week vs Last Week (Monday-first, 7 paired daily values in mins)
+-- ---------------------------------------------------------------------------
+
+--- Returns daily reading minutes for this week (Mon..Sun) vs last week (Mon..Sun):
+---   current_mins   number[7]  -- minutes read Mon..Sun of current week
+---   previous_mins  number[7]  -- minutes read Mon..Sun of previous week
+---   labels         string[7]  -- "mon".."sun"
+---   today_idx      number     -- 1=Mon..7=Sun
+---   total_secs     number     -- total seconds read so far this week
+---   delta_pct      number|nil -- % change vs same elapsed days last week (nil if prev == 0)
+function Data.getThisVsLastWeek()
+    if _cache.this_vs_last_week ~= nil then
+        return _cache.this_vs_last_week or nil
+    end
+
+    local ledger = _getLedger()
+    if not ledger then
+        _cache.this_vs_last_week = false
+        return nil
+    end
+
+    local now       = os.date("*t")
+    local today_idx = _monWeekday(now.wday)
+    local today_ts  = os.time{ year = now.year, month = now.month, day = now.day, hour = 12 }
+    local this_mon  = today_ts - (today_idx - 1) * 86400
+    local last_mon  = this_mon - 7 * 86400
+    local this_sun  = this_mon + 6 * 86400
+
+    local from_day  = os.date("%Y-%m-%d", last_mon)
+    local to_day    = os.date("%Y-%m-%d", this_sun)
+    local daily     = ledger:dailySeconds(from_day, to_day) or {}
+
+    local wd_names = DateNames.weekdayShort() -- [1]=Sun, [2]=Mon..[7]=Sat
+    local labels, cur_mins, prev_mins = {}, {}, {}
+    local cur_elapsed_secs, prev_elapsed_secs = 0, 0
+    local total_secs, any_data = 0, false
+
+    for i = 1, 7 do
+        labels[i] = wd_names[i % 7 + 1]:lower()
+        local c_day = os.date("%Y-%m-%d", this_mon + (i - 1) * 86400)
+        local p_day = os.date("%Y-%m-%d", last_mon + (i - 1) * 86400)
+        local c_sec = daily[c_day] or 0
+        local p_sec = daily[p_day] or 0
+        cur_mins[i]  = c_sec / 60
+        prev_mins[i] = p_sec / 60
+        total_secs   = total_secs + c_sec
+        if c_sec > 0 or p_sec > 0 then any_data = true end
+        if i <= today_idx then
+            cur_elapsed_secs  = cur_elapsed_secs + c_sec
+            prev_elapsed_secs = prev_elapsed_secs + p_sec
+        end
+    end
+
+    if not any_data then
+        _cache.this_vs_last_week = false
+        return nil
+    end
+
+    local delta_pct = nil
+    if prev_elapsed_secs > 0 then
+        delta_pct = math.floor(((cur_elapsed_secs - prev_elapsed_secs) / prev_elapsed_secs) * 100 + 0.5)
+    end
+
+    local week = {
+        current_mins  = cur_mins,
+        previous_mins = prev_mins,
+        labels        = labels,
+        today_idx     = today_idx,
+        total_secs    = total_secs,
+        delta_pct     = delta_pct,
+    }
+    _cache.this_vs_last_week = week
+    return week
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 8: By Day of Week (average reading minutes Mon..Sun across all
+-- calendar days in the selected period)
+-- ---------------------------------------------------------------------------
+
+-- Returns { [1..7] = count } of how many times each Monday-first weekday
+-- (1=Mon..7=Sun) occurs inclusively between `start_str` and `end_str`.
+local function _weekdayCountsInSpan(start_str, end_str)
+    local counts = { 0, 0, 0, 0, 0, 0, 0 }
+    local total = _inclusiveDays(start_str, end_str)
+    local t1    = _dayToNoon(start_str)
+    if total <= 0 or not t1 then return counts end
+
+    local start_mon  = _monWeekday(os.date("*t", t1).wday)
+    local full_weeks = math.floor(total / 7)
+    local rem        = total % 7
+
+    for i = 1, 7 do counts[i] = full_weeks end
+    for r = 0, rem - 1 do
+        local idx = ((start_mon - 1 + r) % 7) + 1
+        counts[idx] = counts[idx] + 1
+    end
+    return counts
+end
+
+--- Returns average reading minutes per weekday (Mon..Sun) over all calendar
+--- days in `period` ("all" or integer year):
+---   values     number[7]  -- average minutes Mon..Sun
+---   labels     string[7]  -- "mon".."sun"
+---   highlight  number|nil -- 1-based index of the most active weekday
+function Data.getByDayOfWeek(period)
+    local key = "by_weekday_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local ledger = _getLedger()
+    local span_start, span_end, prefix = _periodDateSpan(ledger, period)
+    if not span_start or not span_end then
+        _cache[key] = false
+        return nil
+    end
+
+    local secs_by_wd = { 0, 0, 0, 0, 0, 0, 0 }
+    local total_secs = 0
+    for _, e in ipairs(ledger.list) do
+        if (not prefix or e.day:sub(1, 5) == prefix) and (e.secs or 0) > 0 then
+            local ts = _dayToNoon(e.day)
+            if ts then
+                local idx = _monWeekday(os.date("*t", ts).wday)
+                secs_by_wd[idx] = secs_by_wd[idx] + e.secs
+                total_secs      = total_secs + e.secs
+            end
+        end
+    end
+
+    if total_secs <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local wd_counts = _weekdayCountsInSpan(span_start, span_end)
+    local wd_names  = DateNames.weekdayShort() -- [1]=Sun, [2]=Mon..[7]=Sat
+    local values, labels = {}, {}
+    local peak_idx, peak_val = nil, 0
+
+    for i = 1, 7 do
+        labels[i] = wd_names[i % 7 + 1]:lower()
+        local avg_m = (wd_counts[i] > 0) and ((secs_by_wd[i] / wd_counts[i]) / 60) or 0
+        values[i] = avg_m
+        if avg_m > peak_val then
+            peak_val = avg_m
+            peak_idx = i
+        end
+    end
+
+    local res = {
+        values    = values,
+        labels    = labels,
+        highlight = peak_idx,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 9: Time of Day (0-23h average reading minutes per calendar day)
+-- ---------------------------------------------------------------------------
+
+--- Returns 24 hourly average reading minutes (0..23 local time) over all
+--- calendar days in `period` ("all" or integer year):
+---   values     number[24]  -- average minutes per calendar day for hour 0..23
+---   labels     string[24]  -- "0", "", "", "3", "", "", "6", ... "21", "", ""
+---   highlight  number|nil  -- 1-based index (1..24) of peak hour
+function Data.getTimeOfDay(period)
+    local key = "time_of_day_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local summary = Data.getSummary(period)
+    local cal_days = summary and summary.calendar_days or 0
+    if cal_days <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local secs_by_hr = {}
+    for h = 1, 24 do secs_by_hr[h] = 0 end
+    local total_secs = 0
+
+    local conn = Config.openStatsDB()
+    if conn then
+        pcall(function()
+            local sql
+            if type(period) == "number" then
+                local lo = os.time{ year = period,     month = 1, day = 1, hour = 0, min = 0, sec = 0 }
+                local hi = os.time{ year = period + 1, month = 1, day = 1, hour = 0, min = 0, sec = 0 }
+                sql = string.format(
+                    "SELECT CAST(strftime('%%H', start_time, 'unixepoch', 'localtime') AS INTEGER) AS hr, " ..
+                    "SUM(duration) AS secs FROM page_stat_data " ..
+                    "WHERE duration > 0 AND start_time >= %d AND start_time < %d GROUP BY hr",
+                    lo, hi
+                )
+            else
+                sql = "SELECT CAST(strftime('%H', start_time, 'unixepoch', 'localtime') AS INTEGER) AS hr, " ..
+                      "SUM(duration) AS secs FROM page_stat_data WHERE duration > 0 GROUP BY hr"
+            end
+            local stmt = conn:prepare(sql)
+            if stmt then
+                for row in stmt:rows() do
+                    local hr   = tonumber(row[1])
+                    local secs = tonumber(row[2]) or 0
+                    if hr and hr >= 0 and hr <= 23 and secs > 0 then
+                        secs_by_hr[hr + 1] = secs
+                        total_secs = total_secs + secs
+                    end
+                end
+                stmt:close()
+            end
+        end)
+        pcall(conn.close, conn)
+    end
+
+    if total_secs <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local values, labels = {}, {}
+    local peak_idx, peak_val = nil, 0
+    for i = 1, 24 do
+        local h     = i - 1
+        local avg_m = (secs_by_hr[i] / cal_days) / 60
+        values[i]   = avg_m
+        labels[i]   = (h % 3 == 0) and tostring(h) or ""
+        if avg_m > peak_val then
+            peak_val = avg_m
+            peak_idx = i
+        end
+    end
+
+    local res = {
+        values    = values,
+        labels    = labels,
+        highlight = peak_idx,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 10: Daily Reading Duration Distribution (active days, 6 buckets)
+-- ---------------------------------------------------------------------------
+
+local _DURATION_BUCKETS = {
+    { label = "<15m",   max = 15 },
+    { label = "15-30m", max = 30 },
+    { label = "30-45m", max = 45 },
+    { label = "45-60m", max = 60 },
+    { label = "1-2h",   max = 120 },
+    { label = "2h+",    max = math.huge },
+}
+
+--- Returns daily reading duration histogram for active reading days in `period`:
+---   values       number[6]   -- active days per bucket
+---   labels       string[6]   -- "<15m", "15-30m", "30-45m", "45-60m", "1-2h", "2h+"
+---   highlight    number|nil  -- 1-based index of most frequent bucket
+---   mean_secs    number      -- mean reading seconds per active day
+---   median_secs  number      -- median reading seconds per active day
+function Data.getDailyDuration(period)
+    local key = "daily_dur_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local ledger = _getLedger()
+    if not ledger or #ledger.list == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local prefix = type(period) == "number" and string.format("%04d-", period) or nil
+    local secs_list = {}
+    local total_secs = 0
+
+    local values, labels = {}, {}
+    for i, b in ipairs(_DURATION_BUCKETS) do
+        values[i] = 0
+        labels[i] = b.label
+    end
+
+    for _, e in ipairs(ledger.list) do
+        local s = e.secs or 0
+        if s > 0 and (not prefix or e.day:sub(1, 5) == prefix) then
+            secs_list[#secs_list + 1] = s
+            total_secs = total_secs + s
+            local mins = s / 60
+            for i, b in ipairs(_DURATION_BUCKETS) do
+                if mins < b.max then
+                    values[i] = values[i] + 1
+                    break
+                end
+            end
+        end
+    end
+
+    local n = #secs_list
+    if n == 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    table.sort(secs_list)
+    local median_secs
+    if n % 2 == 1 then
+        median_secs = secs_list[(n + 1) / 2]
+    else
+        median_secs = (secs_list[n / 2] + secs_list[n / 2 + 1]) / 2
+    end
+    local mean_secs = total_secs / n
+
+    local peak_idx, peak_val = nil, 0
+    for i = 1, #values do
+        if values[i] > peak_val then
+            peak_val = values[i]
+            peak_idx = i
+        end
+    end
+
+    local dist = {
+        values      = values,
+        labels      = labels,
+        highlight   = peak_idx,
+        mean_secs   = mean_secs,
+        median_secs = median_secs,
+    }
+    _cache[key] = dist
+    return dist
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 11: Author Nationalities (Finished books matched against book tags)
+-- ---------------------------------------------------------------------------
+
+--- Returns author nationality breakdown for Finished books in `period` ("all" or year):
+---   items            { { label = string, count = N, is_unknown = bool }, ... }
+---   total_books      number
+---   known_countries  number
+function Data.getNationalities(period)
+    local key = "nationalities_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local bi = _getBookInfoCacheMaps()
+    local by_path, by_title = bi.kw_by_path, bi.kw_by_title
+    local ok_ms, MetadataSource = pcall(require, "features/library/sui_metadata_source")
+
+    local counts  = {} -- lower_key -> { label = display, count = N, is_unknown = false }
+    local unknown_count = 0
+
+    local total_books = _iterFinishedBooks(period, function(book, c)
+        local tag = nil
+        if type(book.filepath) == "string" and book.filepath ~= "" then
+            tag = by_path[book.filepath]
+            if not tag and ok_ms and MetadataSource and MetadataSource.getBookKeywords then
+                local ok_kw, raw_kw = pcall(MetadataSource.getBookKeywords, book.filepath, nil)
+                if ok_kw and raw_kw then tag = _firstCleanTag(raw_kw) end
+            end
+        end
+        if not tag and type(book.title) == "string" and book.title ~= "" then
+            tag = by_title[book.title:lower()]
+        end
+
+        if tag then
+            local k = tag:lower()
+            local entry = counts[k]
+            if entry then
+                entry.count = entry.count + c
+            else
+                counts[k] = { label = tag, count = c, is_unknown = false }
+            end
+        else
+            unknown_count = unknown_count + c
+        end
+    end)
+
+    if total_books <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local known = {}
+    for _, entry in pairs(counts) do
+        known[#known + 1] = entry
+    end
+    local items, known_countries = _rankBuckets(known, unknown_count, 7)
+
+    local nat = {
+        items           = items,
+        total_books     = total_books,
+        known_countries = known_countries,
+    }
+    _cache[key] = nat
+    return nat
 end
 
 -- ---------------------------------------------------------------------------
