@@ -4,6 +4,7 @@
 local Config    = require("infra/sui_config")
 local Goals     = require("infra/sui_goals")
 local Overlay   = require("features/lockscreen/sui_lockscreen_overlay")
+local Pin       = require("features/lockscreen/sui_lockscreen_pin")
 local _         = require("infra/sui_i18n").translate
 
 local M = {}
@@ -158,8 +159,34 @@ function M.makeMenuItems(ctx_menu)
             text         = _("Preview Lockscreen"),
             help_text    = _("Preview the floating squircle widgets over your configured screensaver image. Tap anywhere to close."),
             enabled_func = Overlay.isEnabled,
+            separator    = true,
             callback     = function()
                 Overlay.showPreview()
+            end,
+        },
+        {
+            text           = _("PIN Lock on Wakeup"),
+            help_text      = _("Ask for a 4-digit PIN when waking the device from sleep. Independent of Lockscreen Widgets."),
+            checked_func   = Pin.isEnabled,
+            keep_menu_open = true,
+            callback       = function(touchmenu)
+                if Pin.isEnabled() then
+                    Pin.setEnabled(false)
+                    refresh(touchmenu)
+                elseif Pin.hasPin() then
+                    Pin.setEnabled(true)
+                    refresh(touchmenu)
+                else
+                    Pin.showSetPinFlow(function() refresh(touchmenu) end)
+                end
+            end,
+        },
+        {
+            text           = _("Change PIN"),
+            enabled_func   = Pin.isEnabled,
+            keep_menu_open = true,
+            callback       = function(touchmenu)
+                Pin.showSetPinFlow(function() refresh(touchmenu) end)
             end,
         },
     }

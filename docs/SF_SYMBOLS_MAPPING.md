@@ -98,3 +98,14 @@ Queste icone supportano la sostituzione diretta tramite file `.svg` negli **Icon
 | `calendar` | `sui_stat_calendar.svg` | Riquadri attività, giorni letti, mese per giorno | ✅ Presente | `\u{ED77}` |
 | `snowflake` | `sui_stat_freeze.svg` | Serie congelata (*Freeze streak*) | ✅ Presente | `\u{F2DC}` |
 | `book.closed` | `sui_stat_book.svg` | Libri completati (*Books finished*) | ✅ Presente | `\u{F401}` |
+
+---
+
+## 6. Lockscreen PIN Keypad (Slot `sui_pin_*`)
+
+Rilevate automaticamente dalla stessa cartella dell'icon pack attivo (`applesymbols/`), con fallback vettoriale anti-aliased se assenti:
+
+| SF Symbol Apple | Nome File Slot SimpleUI | Descrizione / Funzione | Stato in `applesymbols` |
+| :--- | :--- | :--- | :---: |
+| `delete.backward.fill` | `sui_pin_backspace.svg` | Cancella ultima cifra sul tastierino PIN | ⏳ Da aggiungere |
+| `xmark` | `sui_pin_cancel.svg` | Annulla configurazione/cambio PIN | ⏳ Da aggiungere |

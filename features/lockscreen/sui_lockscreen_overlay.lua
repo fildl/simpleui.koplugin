@@ -246,6 +246,15 @@ local function _blitSquircleCorners(bb, mask, x, y, w, h, r, color)
     return true
 end
 
+-- Shared squircle corner radius so every lockscreen widget and PIN button
+-- shares the exact same continuous curvature (0.42*h up to scale(36) on tall
+-- cards/keys; 0.48*h on slim 1-line bars/pills).
+function M.squircleRadius(h, is_slim)
+    local base = Screen:scaleBySize(36)
+    local cap  = math.floor(h * (is_slim and 0.48 or 0.42))
+    return math.min(base, cap)
+end
+
 -- Paints an anti-aliased squircle fill + optional hairline border onto `bb`.
 local function _paintSquircle(bb, x, y, w, h, radius, fill_color, border_color, border_t)
     local r = math.min(math.floor(radius), math.floor(w / 2), math.floor(h / 2))
@@ -279,6 +288,7 @@ local function _paintSquircle(bb, x, y, w, h, radius, fill_color, border_color, 
         end
     end
 end
+M.paintSquircle = _paintSquircle
 
 -- ---------------------------------------------------------------------------
 -- Widget Builders
@@ -371,6 +381,7 @@ local function _resolvePalette()
         bar_bg  = Blitbuffer.Color8(0xD8),
     }
 end
+M.resolvePalette = _resolvePalette
 
 -- Builds the left squircle content: Today's reading time vs Daily Goal + bar.
 local function _buildGoalContent(card_w, stats, pal)
@@ -489,7 +500,7 @@ local function _buildMessageBox(total_w, radius, msg, pal, is_card)
         padding   = 0,
     }
     local msg_h = math.max(Screen:scaleBySize(48), txt:getSize().h + 2 * pad_y)
-    local msg_r = math.min(radius, math.floor(msg_h * 0.48))
+    local msg_r = math.min(radius, M.squircleRadius(msg_h, true))
     return _makeSquircleBox(total_w, msg_h, msg_r, txt, pal, is_card), msg_h
 end
 
@@ -504,7 +515,7 @@ function M.buildOverlay(sw, sh, stats_override)
     local total_w = math.floor(sw * 0.86)
     local card_h  = math.min(Screen:scaleBySize(88), math.floor(sh * 0.14))
     local gap     = Screen:scaleBySize(14)
-    local radius  = math.min(Screen:scaleBySize(36), math.floor(card_h * 0.42))
+    local radius  = M.squircleRadius(card_h, false)
 
     local top_row
     if show_streak then
@@ -716,9 +727,15 @@ function M.install()
         end
         return r1, r2
     end
+
+    -- Also install the independent wake-from-sleep PIN lock hook.
+    local ok_pin, Pin = pcall(require, "features/lockscreen/sui_lockscreen_pin")
+    if ok_pin and Pin then pcall(Pin.install) end
 end
 
 function M.uninstall()
+    local ok_pin, Pin = pcall(require, "features/lockscreen/sui_lockscreen_pin")
+    if ok_pin and Pin then pcall(Pin.uninstall) end
     if not _orig_show then return end
     local ok_ss, Screensaver = pcall(require, "ui/screensaver")
     if ok_ss and Screensaver then
