@@ -2703,6 +2703,10 @@ SimpleUIPlugin._buildMenus = function(self)
         }
     end
 
+    function plugin.makeLockscreenMenuItems(ctx_menu)
+        return require("features/lockscreen/sui_lockscreen_menu").makeMenuItems(ctx_menu)
+    end
+
     local function makeHomescreenMenu(ctx_menu)
         return {
             {
@@ -2715,6 +2719,12 @@ SimpleUIPlugin._buildMenus = function(self)
                 text = _("Wallpaper"),
                 sub_item_table_func = function(tm)
                     return makeWallpaperMenuItems(tm)
+                end,
+            },
+            {
+                text = _("Lockscreen"),
+                sub_item_table_func = function()
+                    return plugin.makeLockscreenMenuItems()
                 end,
             },
             {

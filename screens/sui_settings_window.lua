@@ -291,6 +291,22 @@ local function buildScreens(st)
                 end,
             },
             SUI.ListRow{
+                title        = _("Lockscreen"),
+                inner_w      = iw,
+                show_chevron = true,
+                on_tap       = function()
+                    local plugin = getPlugin()
+                    ctx.push("nested_menu", {
+                        title      = _("Lockscreen"),
+                        items_func = function()
+                            if not (plugin and plugin.makeLockscreenMenuItems) then return {} end
+                            local SUIWindow = require("engines/sui_window")
+                            return plugin.makeLockscreenMenuItems(SUIWindow.makeCtxMenu(ctx))
+                        end,
+                    })
+                end,
+            },
+            SUI.ListRow{
                 title        = _("Presets"),
                 inner_w      = iw,
                 show_chevron = true,

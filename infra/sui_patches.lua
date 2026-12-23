@@ -70,6 +70,10 @@ function M.installAll(plugin)
     if ok_mh and MenuHide then
         pcall(MenuHide.install)
     end
+    local ok_ls, LockscreenOverlay = pcall(require, "features/lockscreen/sui_lockscreen_overlay")
+    if ok_ls and LockscreenOverlay then
+        pcall(LockscreenOverlay.install)
+    end
     LibraryPatches.install()
     -- Wallpaper in FM and fullscreen overlay surfaces.
     WallpaperPatch.install(plugin)
