@@ -763,13 +763,14 @@ local function _firstCleanTag(raw)
     return nil
 end
 
--- Reads both language and keyword lookup maps from CoverBrowser's
+-- Reads language, keyword, and page-count lookup maps from CoverBrowser's
 -- bookinfo_cache.sqlite3 in a single read-only pass per window session.
 local function _getBookInfoCacheMaps()
     if _cache.bookinfo_maps ~= nil then return _cache.bookinfo_maps end
     local maps = {
-        lang_by_path = {}, lang_by_title = {},
-        kw_by_path   = {}, kw_by_title   = {},
+        lang_by_path  = {}, lang_by_title  = {},
+        kw_by_path    = {}, kw_by_title    = {},
+        pages_by_path = {}, pages_by_title = {},
     }
 
     pcall(function()
@@ -783,8 +784,10 @@ local function _getBookInfoCacheMaps()
         pcall(function()
             bconn:exec("PRAGMA busy_timeout = 2000;")
             local stmt = bconn:prepare(
-                "SELECT directory, filename, title, language, keywords FROM bookinfo " ..
-                "WHERE (language IS NOT NULL AND language != '') OR (keywords IS NOT NULL AND keywords != '')"
+                "SELECT directory, filename, title, language, keywords, pages FROM bookinfo " ..
+                "WHERE (language IS NOT NULL AND language != '') " ..
+                "OR (keywords IS NOT NULL AND keywords != '') " ..
+                "OR (pages IS NOT NULL AND pages > 0)"
             )
             if stmt then
                 for row in stmt:rows() do
@@ -804,6 +807,13 @@ local function _getBookInfoCacheMaps()
                         if fp and not maps.kw_by_path[fp] then maps.kw_by_path[fp] = kw end
                         if title and title ~= "" and not maps.kw_by_title[title] then maps.kw_by_title[title] = kw end
                     end
+
+                    local pgs = tonumber(row[6])
+                    if pgs and pgs > 0 then
+                        pgs = math.floor(pgs + 0.5)
+                        if fp and not maps.pages_by_path[fp] then maps.pages_by_path[fp] = pgs end
+                        if title and title ~= "" and not maps.pages_by_title[title] then maps.pages_by_title[title] = pgs end
+                    end
                 end
                 stmt:close()
             end
@@ -815,30 +825,41 @@ local function _getBookInfoCacheMaps()
     return maps
 end
 
--- Reads language lookup maps once per session from statistics.sqlite3 (by md5
--- and lower(title)) merged with the shared bookinfo_cache.sqlite3 pass.
-local function _getBookLanguageMaps()
-    if _cache.book_lang_maps ~= nil then
-        return _cache.book_lang_maps.by_md5, _cache.book_lang_maps.by_path, _cache.book_lang_maps.by_title
-    end
+-- Reads language and page-count lookup maps once per session from
+-- statistics.sqlite3 (by md5 and lower(title)) merged with bookinfo_cache.
+local function _getBookMetaMaps()
+    if _cache.book_meta_maps ~= nil then return _cache.book_meta_maps end
     local bi = _getBookInfoCacheMaps()
-    local by_md5, by_title = {}, {}
+    local lang_by_md5, lang_by_title   = {}, {}
+    local pages_by_md5, pages_by_title = {}, {}
 
     local conn = Config.openStatsDB()
     if conn then
         pcall(function()
-            local stmt = conn:prepare("SELECT md5, title, language FROM book ORDER BY last_open DESC")
+            local stmt = conn:prepare("SELECT md5, title, language, pages FROM book ORDER BY last_open DESC")
             if stmt then
                 for row in stmt:rows() do
+                    local md5   = type(row[1]) == "string" and row[1] or nil
+                    local title = type(row[2]) == "string" and row[2]:lower() or nil
+
                     local lang = _normalizeLanguage(row[3])
                     if lang then
-                        local md5   = type(row[1]) == "string" and row[1] or nil
-                        local title = type(row[2]) == "string" and row[2]:lower() or nil
-                        if md5 and md5 ~= "" and not by_md5[md5] then
-                            by_md5[md5] = lang
+                        if md5 and md5 ~= "" and not lang_by_md5[md5] then
+                            lang_by_md5[md5] = lang
                         end
-                        if title and title ~= "" and not by_title[title] then
-                            by_title[title] = lang
+                        if title and title ~= "" and not lang_by_title[title] then
+                            lang_by_title[title] = lang
+                        end
+                    end
+
+                    local pgs = tonumber(row[4])
+                    if pgs and pgs > 0 then
+                        pgs = math.floor(pgs + 0.5)
+                        if md5 and md5 ~= "" and not pages_by_md5[md5] then
+                            pages_by_md5[md5] = pgs
+                        end
+                        if title and title ~= "" and not pages_by_title[title] then
+                            pages_by_title[title] = pgs
                         end
                     end
                 end
@@ -849,11 +870,22 @@ local function _getBookLanguageMaps()
     end
 
     for title, lang in pairs(bi.lang_by_title) do
-        if not by_title[title] then by_title[title] = lang end
+        if not lang_by_title[title] then lang_by_title[title] = lang end
+    end
+    for title, pgs in pairs(bi.pages_by_title) do
+        if not pages_by_title[title] then pages_by_title[title] = pgs end
     end
 
-    _cache.book_lang_maps = { by_md5 = by_md5, by_path = bi.lang_by_path, by_title = by_title }
-    return by_md5, bi.lang_by_path, by_title
+    local maps = {
+        lang_by_md5    = lang_by_md5,
+        lang_by_path   = bi.lang_by_path,
+        lang_by_title  = lang_by_title,
+        pages_by_md5   = pages_by_md5,
+        pages_by_path  = bi.pages_by_path,
+        pages_by_title = pages_by_title,
+    }
+    _cache.book_meta_maps = maps
+    return maps
 end
 
 --- Returns language breakdown for Finished books in `period` ("all" or year):
@@ -864,7 +896,8 @@ function Data.getLanguages(period)
     local key = "languages_" .. tostring(period)
     if _cache[key] ~= nil then return _cache[key] or nil end
 
-    local by_md5, by_path, by_title = _getBookLanguageMaps()
+    local meta = _getBookMetaMaps()
+    local by_md5, by_path, by_title = meta.lang_by_md5, meta.lang_by_path, meta.lang_by_title
     local counts = {}
     local unknown_count = 0
 
@@ -1494,6 +1527,90 @@ function Data.getNationalities(period)
     }
     _cache[key] = nat
     return nat
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 12: Book Lengths Histogram (Finished books across 6 page-count buckets)
+-- ---------------------------------------------------------------------------
+
+local _LENGTH_BUCKETS = {
+    { label = "<150",    max = 150 },
+    { label = "150-250", max = 250 },
+    { label = "250-350", max = 350 },
+    { label = "350-500", max = 500 },
+    { label = "500-700", max = 700 },
+    { label = "700+",    max = math.huge },
+}
+
+--- Returns page-length distribution for Finished books in `period` ("all" or year):
+---   values         number[6]  -- finished book counts per length bucket
+---   labels         string[6]  -- "<150", "150-250", "250-350", "350-500", "500-700", "700+"
+---   highlight      number|nil -- 1-based index of most frequent bucket
+---   avg_pages      number     -- mean pages per finished book with known length
+---   counted_books  number     -- finished books with known page count
+function Data.getBookLengths(period)
+    local key = "book_lengths_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    local meta = _getBookMetaMaps()
+    local by_md5, by_path, by_title = meta.pages_by_md5, meta.pages_by_path, meta.pages_by_title
+
+    local values, labels = {}, {}
+    for i, b in ipairs(_LENGTH_BUCKETS) do
+        values[i] = 0
+        labels[i] = b.label
+    end
+
+    local total_pages   = 0
+    local counted_books = 0
+
+    _iterFinishedBooks(period, function(book, c)
+        local pgs = tonumber(book.pages)
+        if not (pgs and pgs > 0) and type(book.md5) == "string" and book.md5 ~= "" then
+            local base_md5 = book.md5:gsub("#%d+$", "")
+            pgs = by_md5[base_md5]
+        end
+        if not (pgs and pgs > 0) and type(book.filepath) == "string" and book.filepath ~= "" then
+            pgs = by_path[book.filepath]
+        end
+        if not (pgs and pgs > 0) and type(book.title) == "string" and book.title ~= "" then
+            pgs = by_title[book.title:lower()]
+        end
+
+        if pgs and pgs > 0 then
+            counted_books = counted_books + c
+            total_pages   = total_pages + pgs * c
+            for i, b in ipairs(_LENGTH_BUCKETS) do
+                if pgs < b.max then
+                    values[i] = values[i] + c
+                    break
+                end
+            end
+        end
+    end)
+
+    if counted_books <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local peak_idx, peak_val = nil, 0
+    for i = 1, #values do
+        if values[i] > peak_val then
+            peak_val = values[i]
+            peak_idx = i
+        end
+    end
+
+    local res = {
+        values        = values,
+        labels        = labels,
+        highlight     = peak_idx,
+        avg_pages     = math.floor(total_pages / counted_books + 0.5),
+        counted_books = counted_books,
+    }
+    _cache[key] = res
+    return res
 end
 
 -- ---------------------------------------------------------------------------

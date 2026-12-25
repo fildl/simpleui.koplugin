@@ -157,11 +157,11 @@ local GRID_ALPHA  = 38   -- faint horizontal grid lines
 local BASE_ALPHA  = 100  -- slightly stronger baseline
 
 -- Builds Y-axis tick TextWidgets from 0..y_max by y_step; returns labels,
--- widest label width (y_gutter) and tallest label height (y_lbl_h).
-local function _buildYAxisTicks(y_max, y_step, y_fmt, face, lbl_color)
+-- consistent gutter width (at least `min_gutter`) and uniform line height.
+local function _buildYAxisTicks(y_max, y_step, y_fmt, face, lbl_color, min_gutter)
     local y_labels = {}
-    local y_gutter = 0
-    local y_lbl_h  = 0
+    local y_gutter = min_gutter or 0
+    local y_lbl_h  = SUIStyle.faceHeight(face)
     local tick_val = 0
     while tick_val <= y_max + 0.0001 do
         local tw = UI.makeColoredText{
@@ -172,7 +172,6 @@ local function _buildYAxisTicks(y_max, y_step, y_fmt, face, lbl_color)
         }
         local sz = tw:getSize()
         if sz.w > y_gutter then y_gutter = sz.w end
-        if sz.h > y_lbl_h then y_lbl_h = sz.h end
         y_labels[#y_labels + 1] = { val = tick_val, widget = tw, w = sz.w, h = sz.h }
         tick_val = tick_val + y_step
     end
@@ -223,11 +222,12 @@ function HubCharts.areaChart(opts)
     end
 
     local y_max, y_step = _niceScale(peak, 4)
-    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, _fmtAxisNum, face_lbl, lbl_color)
+    local min_gutter = SZ(Screen:scaleBySize(32))
+    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, _fmtAxisNum, face_lbl, lbl_color, min_gutter)
 
     -- Build X-axis tick label widgets.
     local x_labels = {}
-    local x_lbl_h  = 0
+    local x_lbl_h  = SUIStyle.faceHeight(face_lbl)
     for _, tk in ipairs(x_ticks) do
         local tw = UI.makeColoredText{
             text    = tk.label,
@@ -236,14 +236,13 @@ function HubCharts.areaChart(opts)
             padding = 0,
         }
         local sz = tw:getSize()
-        if sz.h > x_lbl_h then x_lbl_h = sz.h end
         x_labels[#x_labels + 1] = { t = tk.t, widget = tw, w = sz.w, h = sz.h }
     end
 
-    local y_gap    = SZ(Screen:scaleBySize(6))
-    local x_gap    = SZ(Screen:scaleBySize(4))
-    local top_pad  = math.max(SZ(Screen:scaleBySize(6)), math.ceil(y_lbl_h / 2))
-    local right_pad = SZ(Screen:scaleBySize(6))
+    local y_gap     = SZ(Screen:scaleBySize(6))
+    local x_gap     = SZ(Screen:scaleBySize(5))
+    local top_pad   = math.max(SZ(Screen:scaleBySize(6)), math.ceil(y_lbl_h / 2))
+    local right_pad = SZ(Screen:scaleBySize(4))
 
     local plot_x = y_gutter + y_gap
     local plot_w = math.max(20, w - plot_x - right_pad)
@@ -491,11 +490,12 @@ function HubCharts.barChart(opts)
         y_max, y_step = _niceScale(peak, opts.y_steps or 4, opts.integer_only)
     end
 
-    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, y_fmt, face_lbl, lbl_color)
+    local min_gutter = SZ(Screen:scaleBySize(32))
+    local y_labels, y_gutter, y_lbl_h = _buildYAxisTicks(y_max, y_step, y_fmt, face_lbl, lbl_color, min_gutter)
 
     -- X-axis label widgets.
     local x_labels = {}
-    local x_lbl_h  = 0
+    local x_lbl_h  = SUIStyle.faceHeight(face_lbl)
     for i = 1, n do
         local txt = labels[i]
         if txt and txt ~= "" then
@@ -506,7 +506,6 @@ function HubCharts.barChart(opts)
                 padding = 0,
             }
             local sz = tw:getSize()
-            if sz.h > x_lbl_h then x_lbl_h = sz.h end
             x_labels[i] = { widget = tw, w = sz.w, h = sz.h }
         else
             x_labels[i] = false
@@ -689,6 +688,8 @@ function HubCharts.chartCardMetrics(inner_w, body_h, SZ, opts)
     return {
         card_w     = inner_w,
         card_h     = card_h,
+        inner_h    = inner_h,
+        title_h    = title_h,
         content_w  = content_w,
         plot_h     = plot_h,
         footer_h   = footer_h,
@@ -703,15 +704,20 @@ end
 
 --- Wraps a chart widget and optional footer into a uniform full-page rounded
 --- card whose title matches the Stats window title (SUIWindow.TitleRow).
+--- Content is strictly top-anchored with a fixed-height title band so titles,
+--- Y-axes, and baselines stay pixel-aligned when paging across charts.
 --- opts: { metrics, SZ, title, icon, chart, footer }
 function HubCharts.chartCard(opts)
     local m         = opts.metrics
     local SUIWindow = require("engines/sui_window")
 
-    local title_row = SUIWindow.TitleRow{
-        width = m.content_w,
-        icon  = opts.icon,
-        title = opts.title,
+    local title_row = LeftContainer:new{
+        dimen = Geom:new{ w = m.content_w, h = m.title_h },
+        SUIWindow.TitleRow{
+            width = m.content_w,
+            icon  = opts.icon,
+            title = opts.title,
+        },
     }
 
     local body = VerticalGroup:new{
@@ -726,6 +732,20 @@ function HubCharts.chartCard(opts)
         body[#body + 1] = opts.footer
     end
 
+    -- Pad remaining vertical space at the bottom so RoundedFrame never
+    -- vertically centres shorter footers and shifts the title/chart down.
+    -- Wrap in a fresh VerticalGroup instead of mutating `body` after getSize()
+    -- (mutating a measured VerticalGroup leaves its cached _offsets short).
+    local used_h = body:getSize().h
+    local content = body
+    if m.inner_h and used_h < m.inner_h then
+        content = VerticalGroup:new{
+            align = "left",
+            body,
+            VerticalSpan:new{ width = m.inner_h - used_h },
+        }
+    end
+
     return RoundedFrame:new{
         bordersize = m.border,
         color      = SUIStyle.COLOR.gray,
@@ -733,7 +753,7 @@ function HubCharts.chartCard(opts)
         padding    = m.pad,
         width      = m.card_w,
         height     = m.card_h,
-        body,
+        content,
     }
 end
 

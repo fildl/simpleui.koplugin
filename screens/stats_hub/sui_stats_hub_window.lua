@@ -1,9 +1,9 @@
 -- sui_stats_hub_window.lua — Simple UI
 -- Isolated "Stats" hub window inspired by Kograph, tailored for e-ink:
--- Overview (KPIs, Cumulative Pages, Books Completed, Monthly Reading,
--- Languages, Nationalities), Calendar (3x4 Reading Calendar, Streaks +
--- Streak Lengths), and Habits (This Week vs Last Week, By Day of Week,
--- Time of Day, Daily Duration).
+-- Overview (KPIs, Cumulative Pages, Monthly Reading),
+-- Books (Books Completed, Book Lengths, Languages, Nationalities),
+-- Calendar (3x4 Reading Calendar, Streaks + Streak Lengths),
+-- Habits (This Week vs Last Week, By Day of Week, Time of Day, Daily Duration).
 
 local Device          = require("device")
 local Font            = require("ui/font")
@@ -30,6 +30,7 @@ local TAB_STYLE = "pill"  -- "pill" | "underline"
 
 local TABS = {
     { id = "overview", label = _("Overview") },
+    { id = "books",    label = _("Books") },
     { id = "calendar", label = _("Calendar") },
     { id = "habits",   label = _("Habits") },
 }
@@ -332,6 +333,36 @@ function M.show(opts)
         }
     end
 
+    local function buildBookLengthsCard(cm, SZ)
+        local data = Data.getBookLengths(selected_period)
+        if not data or #data.values == 0 then return nil end
+
+        local content_w = cm.content_w
+        local chart = HubCharts.barChart{
+            w            = content_w,
+            h            = cm.plot_h,
+            SZ           = SZ,
+            values       = data.values,
+            labels       = data.labels,
+            highlight    = data.highlight,
+            color        = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+            max_bar_w    = 46,
+            integer_only = true,
+        }
+        if not chart then return nil end
+
+        local caption_str = string.format(_("Avg %s pages"), Data.fmtCount(data.avg_pages))
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Book Lengths"),
+            icon    = "page",
+            chart   = chart,
+            footer  = makeCaption(caption_str, content_w, SZ, false),
+        }
+    end
+
     local function buildLanguagesCard(cm, SZ)
         local data = Data.getLanguages(selected_period)
         if not data or #data.items == 0 then return nil end
@@ -457,12 +488,65 @@ function M.show(opts)
 
         local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
 
-        -- Page 2..6: dedicated full-page chart cards.
+        -- Page 2..3: volume trends over time.
         appendFullPageCard(blocks, cm.top_gap, buildCumulativePagesCard(cm, SZ), true)
-        appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), true)
         appendFullPageCard(blocks, cm.top_gap, buildMonthlyReadingCard(cm, SZ), true)
-        appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), true)
-        appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), true)
+
+        return blocks
+    end
+
+    local function buildEmptyTab(ctx, card_w, SZ, title, icon, description)
+        local content_w  = Frames.contentWidth(ctx.inner_w, SZ)
+        local face_body  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_BODY))
+        local period_lbl = selected_period == "all" and _("All Time") or tostring(selected_period)
+
+        local info = VerticalGroup:new{
+            align = "left",
+            TextBoxWidget:new{
+                text    = description,
+                face    = face_body,
+                fgcolor = UI.CLR_TEXT_SUB,
+                width   = content_w,
+            },
+            VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
+            makeCaption(string.format(_("Period: %s"), period_lbl), content_w, SZ, false),
+        }
+
+        return {
+            {
+                title    = title,
+                children = {
+                    Frames.card{
+                        w       = card_w,
+                        SZ      = SZ,
+                        title   = _("No data"),
+                        icon    = icon,
+                        content = info,
+                    },
+                },
+            },
+        }
+    end
+
+    local function buildBooksBlocks(ctx, inner_w, card_w, body_h, SZ)
+        local blocks = {}
+        local cm     = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
+
+        appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildBookLengthsCard(cm, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), false)
+
+        if #blocks == 0 then
+            return Frames.flow{
+                inner_w    = inner_w,
+                SZ         = SZ,
+                max_h      = body_h,
+                categories = buildEmptyTab(ctx, card_w, SZ,
+                    _("Books"), "book",
+                    _("No finished books recorded for this period.")),
+            }
+        end
 
         return blocks
     end
@@ -621,39 +705,6 @@ function M.show(opts)
         blocks[#blocks + 1] = streak_page
 
         return blocks
-    end
-
-    local function buildEmptyTab(ctx, card_w, SZ, title, icon, description)
-        local content_w  = Frames.contentWidth(ctx.inner_w, SZ)
-        local face_body  = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_BODY))
-        local period_lbl = selected_period == "all" and _("All Time") or tostring(selected_period)
-
-        local info = VerticalGroup:new{
-            align = "left",
-            TextBoxWidget:new{
-                text    = description,
-                face    = face_body,
-                fgcolor = UI.CLR_TEXT_SUB,
-                width   = content_w,
-            },
-            VerticalSpan:new{ width = SZ(Screen:scaleBySize(10)) },
-            makeCaption(string.format(_("Period: %s"), period_lbl), content_w, SZ, false),
-        }
-
-        return {
-            {
-                title    = title,
-                children = {
-                    Frames.card{
-                        w       = card_w,
-                        SZ      = SZ,
-                        title   = _("No data"),
-                        icon    = icon,
-                        content = info,
-                    },
-                },
-            },
-        }
     end
 
     local function buildThisVsLastWeekCard(cm, SZ)
@@ -832,6 +883,8 @@ function M.show(opts)
 
         if active_tab == "overview" then
             return buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
+        elseif active_tab == "books" then
+            return buildBooksBlocks(ctx, inner_w, card_w, body_h, SZ)
         elseif active_tab == "calendar" then
             return buildCalendarBlocks(ctx, inner_w, card_w, body_h, SZ)
         end
