@@ -63,7 +63,8 @@ local VROOT_SEP = "/" .. VirtualPath.ROOT_SEGMENT -- pre-built; avoids alloc per
 
 -- Sole fragment of the flat view. A bare keyword, so it cannot be mistaken
 -- for a value segment.
-VirtualPath.FLAT_SEGMENT = "flat"
+VirtualPath.FLAT_SEGMENT    = "flat"
+VirtualPath.TO_READ_SEGMENT = "to_read"
 
 -- Slashes inside a value (e.g. a tag literally containing "/") would be
 -- misread as path separators. Encode as %2F (URL-encoding convention,
@@ -125,6 +126,9 @@ function VirtualPath.parse(path)
     if #fragments == 1 and fragments[1] == VirtualPath.FLAT_SEGMENT then
         return base_dir, state, nil, "flat"
     end
+    if #fragments == 1 and fragments[1] == VirtualPath.TO_READ_SEGMENT then
+        return base_dir, state, nil, "to_read"
+    end
 
     local pending_dimension = nil
     for _, fragment in ipairs(fragments) do
@@ -161,6 +165,15 @@ end
 
 function VirtualPath.buildFlat(base_dir)
     return base_dir .. VROOT_SEP .. "/" .. VirtualPath.FLAT_SEGMENT
+end
+
+function VirtualPath.buildToRead(base_dir)
+    return base_dir .. VROOT_SEP .. "/" .. VirtualPath.TO_READ_SEGMENT
+end
+
+function VirtualPath.isToRead(path)
+    local _b, _s, _d, level = VirtualPath.parse(path)
+    return level == "to_read"
 end
 
 function VirtualPath.isFlat(path)

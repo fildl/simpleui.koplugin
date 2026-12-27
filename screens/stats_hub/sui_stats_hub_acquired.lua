@@ -287,6 +287,100 @@ function M.getCountsByYear()
     return { by_year = by_year, total = total }
 end
 
+-- Formats a parsed (year, date_str) into a lexicographically sortable
+-- "YYYY-MM-DD" key (bare "YYYY" becomes "YYYY-00-00" so it sorts at the start
+-- of that year).
+local function _sortableDate(y, d)
+    if not y then return nil end
+    if type(d) == "string" and #d >= 10 then
+        return d:sub(1, 10)
+    end
+    return string.format("%04d-00-00", y)
+end
+
+--- Returns fast lookup maps of sortable purchase dates ("YYYY-MM-DD") for all
+--- non-excluded books across the persistent ledger and metadata.calibre:
+---   { by_path = { [norm_path] = date }, by_fname = { [lower_fname] = date },
+---     by_title = { [lower_title] = date }, excluded_path = ..., excluded_title = ... }
+function M.getAllDates()
+    local by_path, by_fname, by_title = {}, {}, {}
+    local excl_path, excl_fname, excl_title = {}, {}, {}
+    local seen_keys = {}
+
+    local function indexPathKey(k, val, is_excl)
+        if type(k) ~= "string" or k:sub(1, 5) ~= "path:" then return end
+        local np = k:sub(6)
+        local fn = np:match("([^/]+)$")
+        if is_excl then
+            excl_path[np] = true
+            if fn then excl_fname[fn] = true end
+        else
+            if not by_path[np] then by_path[np] = val end
+            if fn and not by_fname[fn] then by_fname[fn] = val end
+        end
+    end
+
+    -- 1. Persistent ledger (takes precedence, including manual overrides/exclusions).
+    local store = _openStore()
+    if store then
+        local books = store:readSetting(DATA_KEY)
+        if type(books) == "table" then
+            for key, entry in pairs(books) do
+                if type(entry) == "table" then
+                    seen_keys[key] = true
+                    local nt = _normTitle(entry.title)
+                    if entry.excluded then
+                        indexPathKey(key, nil, true)
+                        if nt then excl_title[nt] = true end
+                    else
+                        local y, d = M.parseDateOrYear(entry.date or (entry.year and tostring(entry.year)))
+                        local sdate = _sortableDate(y, d)
+                        if sdate then
+                            indexPathKey(key, sdate, false)
+                            if nt and not by_title[nt] then by_title[nt] = sdate end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Merge metadata.calibre entries not already overridden in the ledger.
+    for _, fp in ipairs(_findMetadataCalibreFiles()) do
+        local raw  = _loadJsonFile(fp)
+        local list = type(raw) == "table" and (raw.books or raw) or nil
+        if type(list) == "table" then
+            for _, b in ipairs(list) do
+                local key = M.bookKey(b)
+                if key and not seen_keys[key] then
+                    local y, d  = M.parseTimestamp(_extractRawTimestamp(b))
+                    local sdate = _sortableDate(y, d)
+                    if sdate then
+                        local lp = _normPath(b.lpath)
+                        local nt = _normTitle(b.title)
+                        if lp and not excl_path[lp] then
+                            if not by_path[lp] then by_path[lp] = sdate end
+                            local fn = lp:match("([^/]+)$")
+                            if fn and not excl_fname[fn] and not by_fname[fn] then
+                                by_fname[fn] = sdate
+                            end
+                        end
+                        if nt and not excl_title[nt] and not by_title[nt] then
+                            by_title[nt] = sdate
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return {
+        by_path  = by_path,
+        by_fname = by_fname,
+        by_title = by_title,
+    }
+end
+
 -- ---------------------------------------------------------------------------
 -- Manual On-Device Read/Write Helpers (Book Hold Dialog)
 -- ---------------------------------------------------------------------------

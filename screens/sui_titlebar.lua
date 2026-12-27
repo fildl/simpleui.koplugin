@@ -100,6 +100,7 @@ local _VIS_DEFAULTS = {
     series        = false,
     tags          = false,
     nationality   = true,
+    to_read       = true,
     [COLL_ID]     = false,
     -- Shown by default where the pagination bar no longer shows the page.
     [PAGE_ID]     = function()
@@ -1362,15 +1363,17 @@ function M.getTabsEntries()
     return entries
 end
 
--- Tab strip items of the visible entries; the search button gets a blank
--- cell of its width. Also returns whether the search button is shown.
-local function _stripItems(search_w)
+-- Tab strip items of the visible entries; when `separate_search` is true the
+-- search button is anchored on the left edge outside the centred tab strip.
+local function _stripItems(search_w, separate_search)
     local items, has_search = {}, false
     for _i, e in ipairs(M.getTabsEntries()) do
         if e.visible then
             if e.id == SEARCH_ID then
                 has_search = true
-                items[#items + 1] = { id = e.id, spacer_w = search_w }
+                if not separate_search then
+                    items[#items + 1] = { id = e.id, spacer_w = search_w }
+                end
             else
                 items[#items + 1] = { id = e.id, label = e.label }
             end
@@ -1473,28 +1476,32 @@ local function _applyTabs(fm_self, tb)
 
     -- Back button; shown only when there is somewhere to go back to.
     -- Same icon/slot scale as search and menu so glyphs match visually.
+    -- Re-apply custom SF Symbol icons AFTER _padTapArea (btn:update resets btn.image).
     _hideNativeLeftButton(fm_self, tb)
     local up_btn  = _newBackButton(tb, fm_self, iw, "left", TABS_ICON_SCALE)
     _padTapArea(up_btn, m)
+    _applyBackIcon(up_btn)
     local up_x = m.margin - m.tap_pad_h
     up_btn.overlap_offset = { up_x, 0 }
     table.insert(tb, up_btn)
     fm_self._titlebar_up_btn = up_btn
 
-    -- Search button: sits in its own cell of the tab strip and is shown only
-    -- with the tabs.
-    local items, has_search = _stripItems(iw)
+    -- Search button: anchored on the right edge at the library root so the
+    -- text tabs sit symmetrically centred on screen.
+    local items, has_search = _stripItems(iw, true)
     local search_btn
     if has_search then
-        search_btn = _newSearchButton(tb, fm_self, iw, nil, TABS_ICON_SCALE)
+        search_btn = _newSearchButton(tb, fm_self, iw, "right", TABS_ICON_SCALE)
         _padTapArea(search_btn, m)
+        local S = SUIStyle()
+        if S then S.applyIconToBtn("sui_search", search_btn) end
         search_btn.overlap_offset = { _hideOffset(sw), 0 }
         table.insert(tb, search_btn)
         fm_self._titlebar_search_btn = search_btn
     end
 
-    -- Tab strip: flush left while the back button is hidden, shifted right
-    -- of it while shown. It always ends where the menu button begins.
+    -- Tab strip: centred on screen at the library root; flush left after the
+    -- back button on inner views.
     local strip_x_flush = m.margin
     local strip_x_back  = m.margin + iw + m.back_gap
     local strip = require("engines/sui_tab_strip").new{
@@ -1510,6 +1517,7 @@ local function _applyTabs(fm_self, tb)
         end,
         -- Long press: switch to the tab, then show its view and sort options.
         on_hold = function(mode)
+            if mode == "to_read" then return end
             if mode == COLL_ID then
                 _openCollections(fm_self)
                 return require("features/library/sui_sort_sheet").show(fm_self, COLL_ID)
@@ -1529,32 +1537,47 @@ local function _applyTabs(fm_self, tb)
 
     local page_count = M.isItemVisible(PAGE_ID) and _newPageCount(tb, m, fm_self) or nil
 
-    -- Library root: tabs with the current mode highlighted. Inner view: its
-    -- name. The page count ends the strip, in place of the menu button where
-    -- that is hidden.
+    -- Library root: tabs centred on screen with search button on the right.
+    -- Inner view: label flush left next to back arrow.
     local last_view, last_back_visible
     local function layout(view, back_visible)
         local x = back_visible and strip_x_back or strip_x_flush
         local menu_visible = _isFilesystemView(view) or _isFlatView(view)
         local root = _isLibraryRoot(view)
-        local count_right = menu_visible and menu_x or (sw - m.margin)
-        local strip_end = menu_x
-        if page_count and page_count.w > 0 then
-            strip_end = math.min(menu_x, count_right - page_count.w - m.back_gap)
+        local show_s = search_btn ~= nil and root and not back_visible
+
+        -- Pack right-side items from the right margin inward: menu -> search -> page count.
+        local right_x = sw - m.margin
+        if menu_visible then
+            right_x = right_x - iw - m.back_gap
         end
-        strip:setSpan(x, strip_end - x)
+        if search_btn then
+            if show_s then
+                search_btn.overlap_offset = { right_x - iw - m.tap_pad_h, 0 }
+                right_x = right_x - iw - m.back_gap
+            else
+                search_btn.overlap_offset = { _hideOffset(sw), 0 }
+            end
+        end
+        local count_right = right_x
+        local strip_end   = right_x
+        if page_count and page_count.w > 0 then
+            strip_end = count_right - page_count.w - m.back_gap
+        end
+
+        strip:setSpan(x, math.max(1, strip_end - x))
         setMenuVisible(menu_visible)
         if root then
             local BM = _BrowseMeta()
             strip:setActive(BM and BM.getPathMode(view.path) or "normal")
+            local used_w = strip[1] and strip[1]:getSize().w or 0
+            if used_w > 0 and used_w < (strip_end - x) then
+                local cx = math.floor((sw - used_w) / 2)
+                local tx = math.max(x, math.min(strip_end - used_w, cx))
+                strip.overlap_offset = { tx, 0 }
+            end
         else
             strip:setLabel(_innerViewLabel(view))
-        end
-        -- The search button sits in its cell; hidden with a label.
-        if search_btn then
-            local cell_x = strip:getCellX(SEARCH_ID)
-            search_btn.overlap_offset = {
-                cell_x and (x + cell_x - m.tap_pad_h) or _hideOffset(sw), 0 }
         end
         if page_count then page_count:place(count_right) end
     end

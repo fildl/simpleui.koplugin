@@ -80,10 +80,11 @@ local DIM_LABELS = {
     series      = _("Series"),
     tags        = _("Tags"),
     nationality = _("Library"),
+    to_read     = _("To Read"),
 }
 
 -- Ordered browse modes: the filesystem view followed by every metadata dimension.
-M.MODES = { "normal", "author", "series", "tags", "nationality" }
+M.MODES = { "normal", "author", "series", "tags", "nationality", "to_read" }
 
 function M.getModeLabel(mode)
     if mode == "normal" then return _("Folders") end
@@ -242,7 +243,8 @@ end
 
 function M.getPathMode(path)
     if not VirtualPath.isVirtual(path) then return "normal" end
-    local _base, state, active_dimension = VirtualPath.parse(path)
+    local _base, state, active_dimension, level = VirtualPath.parse(path)
+    if level == "to_read" then return "to_read" end
     return active_dimension or FilterState.entryDimension(state) or "normal"
 end
 
@@ -290,6 +292,11 @@ function M.exitToNormal(fc, fm, keep_real)
     end
 end
 
+local function _modeRootPath(base, mode)
+    if mode == "to_read" then return VirtualPath.buildToRead(base) end
+    return VirtualPath.buildDimList(base, nil, mode)
+end
+
 function M.navigateTo(fm, mode)
     local fc = fm and fm.file_chooser
     if not fc then return end
@@ -301,7 +308,7 @@ function M.navigateTo(fm, mode)
         return
     end
 
-    local target = VirtualPath.buildDimList(base, nil, mode)
+    local target = _modeRootPath(base, mode)
     -- Always mark the dim_list root as the entry point so the up button is
     -- never shown when the user is at the top-level Authors/Series list.
     fc._browse_by_meta_entry_path = target
@@ -358,7 +365,7 @@ end
 function M.navigateToRoot(fc, fm, mode)
     if not fc or not mode then return end
     local base   = _libraryRoot(fc)
-    local target = VirtualPath.buildDimList(base, nil, mode)
+    local target = _modeRootPath(base, mode)
     -- Re-set the entry path so the up button stays hidden at this level.
     fc._browse_by_meta_entry_path = target
     -- No remembered position: the list opens on page 1.
@@ -414,7 +421,7 @@ end
 function M.isAtVirtualRoot(fc, mode)
     if not fc or not mode then return false end
     local base   = _libraryRoot(fc)
-    local target = VirtualPath.buildDimList(base, nil, mode)
+    local target = _modeRootPath(base, mode)
     return fc.path == target
 end
 
@@ -745,6 +752,20 @@ local function _getVirtualList(fc, path, collate)
         return dirs, files
     end
 
+    -- Flat "To Read" view: Unread + On Hold books under base_dir.
+    if level == "to_read" then
+        local ToRead = require("features/library/sui_to_read")
+        for _i, fullpath in ipairs(LibraryScan.getDocumentList(base_dir)) do
+            local fname = fullpath:match("[^/]*$")
+            local attr  = lfs.attributes(fullpath)
+            if attr and attr.mode == "file" and fc:show_file(fname, fullpath)
+                    and ToRead.isToReadBook(fullpath) then
+                files[#files + 1] = fc:getListItem(path, fname, fullpath, attr, collate)
+            end
+        end
+        return dirs, files
+    end
+
     if level == "root" then
         for i, dimension in ipairs(FilterState.ORDERED_DIMENSIONS) do
             local text  = _("Browse by") .. " " .. DIM_LABELS[dimension]
@@ -925,6 +946,10 @@ local function _installPatches()
             local tab_mode = TabViews.rootMode(path)
             if tab_mode then
                 if #dirs > 1 then table.sort(dirs, TabViews.dirSorter(fc, tab_mode)) end
+            elseif level == "to_read" then
+                if #fls > 1 then
+                    require("features/library/sui_to_read").sortByPurchaseDate(fls)
+                end
             elseif level == "dim_list" or level == "file_list" or level == "flat" then
                 local collate, collate_id = fc:getCollate()
                 local reverse = G_reader_settings:isTrue("reverse_collate")
