@@ -74,6 +74,10 @@ function M.installAll(plugin)
     if ok_ls and LockscreenOverlay then
         pcall(LockscreenOverlay.install)
     end
+    local ok_acq, AcquiredBooks = pcall(require, "screens/stats_hub/sui_stats_hub_acquired")
+    if ok_acq and AcquiredBooks then
+        pcall(AcquiredBooks.install)
+    end
     LibraryPatches.install()
     -- Wallpaper in FM and fullscreen overlay surfaces.
     WallpaperPatch.install(plugin)

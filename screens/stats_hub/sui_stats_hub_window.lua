@@ -1,7 +1,7 @@
 -- sui_stats_hub_window.lua — Simple UI
 -- Isolated "Stats" hub window inspired by Kograph, tailored for e-ink:
 -- Overview (KPIs, Cumulative Pages, Monthly Reading),
--- Books (Books Completed, Book Lengths, Languages, Nationalities),
+-- Books (Books Completed, Bought vs Read, Book Lengths, Languages, Nationalities),
 -- Calendar (3x4 Reading Calendar, Streaks + Streak Lengths),
 -- Habits (This Week vs Last Week, By Day of Week, Time of Day, Daily Duration).
 
@@ -293,6 +293,82 @@ function M.show(opts)
         }
     end
 
+    local function buildBoughtVsReadCard(cm, SZ)
+        local data = Data.getBoughtVsRead(selected_period)
+        if not data then return nil end
+
+        local content_w = cm.content_w
+        local ink       = SUIStyle.accent(SUIStyle.COLOR.text_primary)
+
+        local function formatBalance(read_n, bought_n)
+            if bought_n > 0 then
+                local net     = read_n - bought_n
+                local net_str = (net == 0) and "0" or string.format("%+d", net)
+                local pct     = math.floor((read_n / bought_n) * 100 + 0.5)
+                return string.format(_("%s read vs %s bought · %s (%d%%)"),
+                    Data.fmtCount(read_n), Data.fmtCount(bought_n), net_str, pct)
+            end
+            return string.format(_("%s read vs 0 bought"), Data.fmtCount(read_n))
+        end
+
+        local chart, footer
+        if data.mode == "all" then
+            chart = HubCharts.barChart{
+                w            = content_w,
+                h            = cm.plot_h,
+                SZ           = SZ,
+                values       = data.read_values,
+                ghost        = data.bought_values,
+                labels       = data.labels,
+                color        = ink,
+                max_bar_w    = 24,
+                integer_only = true,
+            }
+            if not chart then return nil end
+
+            local cap_str = formatBalance(data.read_total, data.bought_total)
+            if data.truncated_years then
+                cap_str = string.format(_("Last 8 years · %s"), cap_str)
+            end
+
+            footer = VerticalGroup:new{
+                align = "left",
+                HubCharts.barPairLegend{
+                    SZ            = SZ,
+                    primary_label = _("Read"),
+                    ghost_label   = _("Bought"),
+                    color         = ink,
+                },
+                VerticalSpan:new{ width = SZ(Screen:scaleBySize(4)) },
+                makeCaption(cap_str, content_w, SZ, false),
+            }
+        else
+            chart = HubCharts.barChart{
+                w            = content_w,
+                h            = cm.plot_h,
+                SZ           = SZ,
+                values       = data.values,
+                labels       = data.labels,
+                highlight    = data.highlight,
+                color        = ink,
+                max_bar_w    = 52,
+                integer_only = true,
+            }
+            if not chart then return nil end
+
+            footer = makeCaption(formatBalance(data.read_total, data.bought_total), content_w, SZ, false)
+        end
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Bought vs Read"),
+            icon    = "chart",
+            chart   = chart,
+            footer  = footer,
+        }
+    end
+
     local function buildMonthlyReadingCard(cm, SZ)
         local data = Data.getMonthlyReading(selected_period)
         if not data then return nil end
@@ -533,6 +609,7 @@ function M.show(opts)
         local cm     = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
 
         appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildBoughtVsReadCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildBookLengthsCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), false)

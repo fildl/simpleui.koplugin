@@ -4,6 +4,7 @@
 -- calculators without modifying upstream insight windows.
 
 local _           = require("infra/sui_i18n").translate
+local Acquired    = require("screens/stats_hub/sui_stats_hub_acquired")
 local Config      = require("infra/sui_config")
 local DateNames   = require("infra/sui_datenames")
 local Finished    = require("infra/stats/sui_stats_finished")
@@ -1608,6 +1609,112 @@ function Data.getBookLengths(period)
         highlight     = peak_idx,
         avg_pages     = math.floor(total_pages / counted_books + 0.5),
         counted_books = counted_books,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- Step 13: Bought vs Read (Calibre Date `timestamp` vs Finished Books)
+-- ---------------------------------------------------------------------------
+
+local MAX_PAIRED_YEARS = 8
+
+--- Returns Bought vs Read comparison data for `period` ("all" or integer year):
+---   Yearly mode:
+---     mode = "year", values = { bought, read }, labels = { "bought", "read" },
+---     highlight = 2, bought_total, read_total, has_acquired
+---   All Time mode (paired bars per year, capped to last 8 years):
+---     mode = "all", read_values, bought_values, labels, read_total,
+---     bought_total, truncated_years, has_acquired
+function Data.getBoughtVsRead(period)
+    local key = "bought_vs_read_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    -- Ensure the wireless capture hook is attached if calibre.koplugin loaded lazily.
+    pcall(Acquired.install)
+    local acq = Acquired.getCountsByYear()
+    local current_year = tonumber(os.date("%Y"))
+
+    if period == "all" then
+        local read_by_year = {}
+        local read_total = _iterFinishedBooks("all", function(book, c)
+            local y = book.year
+            if y then
+                read_by_year[y] = (read_by_year[y] or 0) + c
+            end
+        end)
+
+        local bought_by_year = acq.by_year or {}
+        local bought_total   = acq.total or 0
+        if read_total <= 0 and bought_total <= 0 then
+            _cache[key] = false
+            return nil
+        end
+
+        local min_y, max_y = nil, nil
+        for y in pairs(read_by_year) do
+            if not min_y or y < min_y then min_y = y end
+            if not max_y or y > max_y then max_y = y end
+        end
+        for y in pairs(bought_by_year) do
+            if not min_y or y < min_y then min_y = y end
+            if not max_y or y > max_y then max_y = y end
+        end
+        if not min_y then
+            _cache[key] = false
+            return nil
+        end
+        if current_year and current_year > max_y then max_y = current_year end
+
+        local span = max_y - min_y + 1
+        local start_y = min_y
+        local truncated_years = false
+        if span > MAX_PAIRED_YEARS then
+            start_y = max_y - (MAX_PAIRED_YEARS - 1)
+            span = MAX_PAIRED_YEARS
+            truncated_years = true
+        end
+
+        local short_lbl = span > 6
+        local read_vals, bought_vals, labels = {}, {}, {}
+        for y = start_y, max_y do
+            local idx = #labels + 1
+            read_vals[idx]   = read_by_year[y] or 0
+            bought_vals[idx] = bought_by_year[y] or 0
+            labels[idx]      = short_lbl and string.format("'%02d", y % 100) or tostring(y)
+        end
+
+        local res = {
+            mode            = "all",
+            read_values     = read_vals,
+            bought_values   = bought_vals,
+            labels          = labels,
+            read_total      = read_total,
+            bought_total    = bought_total,
+            truncated_years = truncated_years,
+            has_acquired    = bought_total > 0,
+        }
+        _cache[key] = res
+        return res
+    end
+
+    local y = tonumber(period) or current_year
+    local read_total   = _iterFinishedBooks(y, function() end)
+    local bought_total = (acq.by_year and acq.by_year[y]) or 0
+    if read_total <= 0 and bought_total <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local res = {
+        mode         = "year",
+        values       = { bought_total, read_total },
+        labels       = { _("bought"), _("read") },
+        highlight    = 2,
+        bought_total = bought_total,
+        read_total   = read_total,
+        has_acquired = (acq.total or 0) > 0,
     }
     _cache[key] = res
     return res

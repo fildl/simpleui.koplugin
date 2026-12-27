@@ -327,6 +327,40 @@ local function pubYearItem(ctx)
     }
 end
 
+local function purchaseDateItem(ctx)
+    local Acquired = require("screens/stats_hub/sui_stats_hub_acquired")
+    local title    = bookTitle(ctx.path)
+    local cur_date = Acquired.getBookDate(ctx.path, title)
+    local display_val = cur_date or "—"
+    return {
+        text     = _("Purchase date"),
+        value    = display_val,
+        sui_icon = "calendar_select",
+        callback = function()
+            ctx.close()
+            local Dialogs = require("features/dialogs/sui_dialogs")
+            Dialogs.prompt{
+                title       = _("Purchase date"),
+                description = _("Enter purchase date (YYYY-MM-DD or YYYY), or leave empty to exclude from Bought stats:"),
+                value       = cur_date or "",
+                hint        = "YYYY-MM-DD",
+                allow_empty = true,
+                ok_text     = _("Save"),
+                cancel_text = _("Cancel"),
+                validate    = function(text)
+                    if text ~= "" and not Acquired.parseDateOrYear(text) then
+                        return _("Please enter YYYY-MM-DD or a 4-digit year")
+                    end
+                end,
+                on_submit   = function(text)
+                    Acquired.setBookDate(ctx.path, title, text)
+                    if ctx.refresh then ctx.refresh() end
+                end,
+            }
+        end,
+    }
+end
+
 -- Rows registered through FileManager:addFileDialogButtons.
 local function registeredRows(ctx)
     local rows = {}
@@ -355,6 +389,7 @@ local function listRows(ctx, registered, delete)
 
     if ctx.is_book then
         Rows.pushRow(rows, pubYearItem(ctx))
+        Rows.pushRow(rows, purchaseDateItem(ctx))
     end
 
     for _i, row in ipairs(registered) do
