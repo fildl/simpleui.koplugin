@@ -2207,7 +2207,7 @@ function SUIWindow.TitleRow(opts)
         local sz = SZ(Screen:scaleBySize(26))
         local icon_w
         local stat_slot = opts.icon == "calendar_select" and "sui_stat_calendar" or ("sui_stat_" .. opts.icon)
-        local override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. opts.icon) or SUIStyle.getIcon(opts.icon))
+        local override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. opts.icon) or SUIStyle.getIcon("sui_action_" .. opts.icon) or SUIStyle.getIcon(opts.icon))
         if override then
             local safe_file = SUIStyle.safeIconPath and SUIStyle.safeIconPath(override, nil) or override
             local ImageWidget = require("ui/widget/imagewidget")

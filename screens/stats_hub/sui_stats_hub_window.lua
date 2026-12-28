@@ -487,6 +487,37 @@ function M.show(opts)
         }
     end
 
+    local function buildYearAgoCard(inner_w, body_h, SZ)
+        local data = Data.getYearAgoBooks()
+        if not data or #data.books == 0 then return nil end
+
+        local cm = HubCharts.chartCardMetrics(inner_w, body_h, SZ, { compact_footer = true })
+        local content = HubCharts.yearAgoContent{
+            w     = cm.content_w,
+            h     = cm.plot_h,
+            SZ    = SZ,
+            books = data.books,
+        }
+        if not content then return nil end
+
+        local n = #data.books
+        local footer_text = data.date_range
+        if n > 3 then
+            footer_text = string.format(_("%s · +%d more"), data.date_range, n - 3)
+        elseif n > 1 then
+            footer_text = string.format(_("%s · %d books"), data.date_range, n)
+        end
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("A Year Ago"),
+            icon    = "history",
+            chart   = content,
+            footer  = makeCaption(footer_text, cm.content_w, SZ, true),
+        }
+    end
+
     local function buildOverviewBlocks(ctx, inner_w, card_w, body_h, SZ)
         local page1_cats = {}
         local function addP1(title, children)
@@ -551,6 +582,11 @@ function M.show(opts)
         -- Page 2..3: volume trends over time.
         appendFullPageCard(blocks, cm.top_gap, buildCumulativePagesCard(cm, SZ), true)
         appendFullPageCard(blocks, cm.top_gap, buildMonthlyReadingCard(cm, SZ), true)
+
+        -- Page 4 (current year / All Time only): A Year Ago.
+        if is_current_year or is_all_time then
+            appendFullPageCard(blocks, cm.top_gap, buildYearAgoCard(inner_w, body_h, SZ), true)
+        end
 
         return blocks
     end

@@ -764,14 +764,15 @@ local function _firstCleanTag(raw)
     return nil
 end
 
--- Reads language, keyword, and page-count lookup maps from CoverBrowser's
--- bookinfo_cache.sqlite3 in a single read-only pass per window session.
+-- Reads language, keyword, page-count, and filepath lookup maps from
+-- CoverBrowser's bookinfo_cache.sqlite3 in a single read-only pass per session.
 local function _getBookInfoCacheMaps()
     if _cache.bookinfo_maps ~= nil then return _cache.bookinfo_maps end
     local maps = {
         lang_by_path  = {}, lang_by_title  = {},
         kw_by_path    = {}, kw_by_title    = {},
         pages_by_path = {}, pages_by_title = {},
+        path_by_ta    = {}, path_by_title  = {},
     }
 
     pcall(function()
@@ -785,31 +786,43 @@ local function _getBookInfoCacheMaps()
         pcall(function()
             bconn:exec("PRAGMA busy_timeout = 2000;")
             local stmt = bconn:prepare(
-                "SELECT directory, filename, title, language, keywords, pages FROM bookinfo " ..
-                "WHERE (language IS NOT NULL AND language != '') " ..
-                "OR (keywords IS NOT NULL AND keywords != '') " ..
-                "OR (pages IS NOT NULL AND pages > 0)"
+                "SELECT directory, filename, title, authors, language, keywords, pages FROM bookinfo"
             )
             if stmt then
                 for row in stmt:rows() do
                     local dir   = type(row[1]) == "string" and row[1] or nil
                     local fname = type(row[2]) == "string" and row[2] or nil
                     local title = type(row[3]) == "string" and row[3]:lower() or nil
+                    local auths = type(row[4]) == "string" and row[4] or nil
                     local fp    = (dir and fname) and ((dir:sub(-1) == "/") and (dir .. fname) or (dir .. "/" .. fname)) or nil
 
-                    local lang = _normalizeLanguage(row[4])
+                    if fp and title and title ~= "" then
+                        local exists = lfs.attributes(fp, "mode") == "file"
+                        local first_a = auths and auths:match("^([^\r\n]+)")
+                        local ta_key  = (first_a and first_a ~= "")
+                            and (title .. "\0" .. first_a:lower())
+                            or nil
+                        if ta_key and (not maps.path_by_ta[ta_key] or exists) then
+                            maps.path_by_ta[ta_key] = fp
+                        end
+                        if not maps.path_by_title[title] or exists then
+                            maps.path_by_title[title] = fp
+                        end
+                    end
+
+                    local lang = _normalizeLanguage(row[5])
                     if lang then
                         if fp and not maps.lang_by_path[fp] then maps.lang_by_path[fp] = lang end
                         if title and title ~= "" and not maps.lang_by_title[title] then maps.lang_by_title[title] = lang end
                     end
 
-                    local kw = _firstCleanTag(row[5])
+                    local kw = _firstCleanTag(row[6])
                     if kw then
                         if fp and not maps.kw_by_path[fp] then maps.kw_by_path[fp] = kw end
                         if title and title ~= "" and not maps.kw_by_title[title] then maps.kw_by_title[title] = kw end
                     end
 
-                    local pgs = tonumber(row[6])
+                    local pgs = tonumber(row[7])
                     if pgs and pgs > 0 then
                         pgs = math.floor(pgs + 0.5)
                         if fp and not maps.pages_by_path[fp] then maps.pages_by_path[fp] = pgs end
@@ -1786,6 +1799,134 @@ function Data.getFictionSplit(period)
         total_books = total_books,
     }
     _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
+-- A Year Ago (Overview dedicated card)
+-- ---------------------------------------------------------------------------
+
+local YEAR_AGO_MIN_SECS = 60
+
+local function _fmtFullDateRange(from_ts, end_ts)
+    local a = os.date("*t", from_ts)
+    local b = os.date("*t", end_ts)
+    local months = DateNames.monthShort()
+    local ma, mb = months[a.month], months[b.month]
+    if a.year ~= b.year then
+        return string.format("%s %d, %d – %s %d, %d", ma, a.day, a.year, mb, b.day, b.year)
+    end
+    return string.format("%s %d – %s %d, %d", ma, a.day, mb, b.day, b.year)
+end
+
+--- Returns all books read (>= 60s) during the 7-day window around today's date
+--- one year ago, ordered by reading duration descending:
+---   { from_ts, to_ts, date_range, books = { { title, authors, secs, days, pages, filepath }, ... } }
+--- Returns nil when nothing was read in that window.
+function Data.getYearAgoBooks(now_ts)
+    local use_cache = (now_ts == nil)
+    if use_cache and _cache.year_ago ~= nil then
+        return _cache.year_ago or nil
+    end
+
+    local ok_ya, YearAgo = pcall(require, "infra/stats/sui_stats_year_ago")
+    if not (ok_ya and YearAgo and YearAgo.window) then return nil end
+
+    local from_ts, to_ts = YearAgo.window(now_ts or os.time())
+    local conn = Config.openStatsDB()
+    if not conn then return nil end
+
+    local bi = _getBookInfoCacheMaps()
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    local function fileExists(p)
+        return type(p) == "string" and p ~= "" and ok_lfs and lfs
+            and lfs.attributes(p, "mode") == "file"
+    end
+
+    -- Fallback filepath map from FinishedBooks (covers archived/moved entries).
+    local fin_by_md5, fin_by_title = {}, {}
+    pcall(function()
+        local FB = require("infra/stats/sui_stats_finished")
+        if FB and FB.getBooks then
+            for _, fb in ipairs(FB.getBooks() or {}) do
+                local fp = fb.filepath or fb.path
+                if fileExists(fp) then
+                    if type(fb.md5) == "string" and fb.md5 ~= "" and not fin_by_md5[fb.md5] then
+                        fin_by_md5[fb.md5] = fp
+                    end
+                    if type(fb.title) == "string" and fb.title ~= "" then
+                        local tl = fb.title:lower()
+                        if not fin_by_title[tl] then fin_by_title[tl] = fp end
+                    end
+                end
+            end
+        end
+    end)
+
+    local books = {}
+    pcall(function()
+        local sql = string.format([[
+            SELECT b.md5, b.title, b.authors,
+                   SUM(p.duration) AS secs,
+                   COUNT(DISTINCT date(p.start_time, 'unixepoch', 'localtime')) AS days,
+                   COUNT(DISTINCT date(p.start_time, 'unixepoch', 'localtime') || ':' || p.page) AS pages
+            FROM page_stat_data p
+            JOIN book b ON b.id = p.id_book
+            WHERE p.start_time >= %d AND p.start_time < %d AND p.duration > 0
+            GROUP BY p.id_book
+            HAVING SUM(p.duration) >= %d
+            ORDER BY secs DESC
+        ]], from_ts, to_ts, YEAR_AGO_MIN_SECS)
+        local stmt = conn:prepare(sql)
+        if stmt then
+            for row in stmt:rows() do
+                local md5   = type(row[1]) == "string" and row[1] or nil
+                local title = type(row[2]) == "string" and row[2] or ""
+                local auths = type(row[3]) == "string" and row[3] or ""
+                if auths == "N/A" then auths = "" end
+                local secs  = tonumber(row[4]) or 0
+                local days  = tonumber(row[5]) or 0
+                local pages = tonumber(row[6]) or 0
+
+                if title ~= "" and secs >= YEAR_AGO_MIN_SECS then
+                    local tl      = title:lower()
+                    local first_a = auths:match("^([^\r\n]+)")
+                    local ta_key  = (first_a and first_a ~= "") and (tl .. "\0" .. first_a:lower()) or nil
+                    local fp      = (ta_key and bi.path_by_ta[ta_key])
+                        or bi.path_by_title[tl]
+                        or (md5 and fin_by_md5[md5])
+                        or fin_by_title[tl]
+                    if fp and not fileExists(fp) then fp = nil end
+
+                    books[#books + 1] = {
+                        title    = title,
+                        authors  = auths:gsub("\n", ", "),
+                        secs     = math.floor(secs + 0.5),
+                        days     = math.floor(days + 0.5),
+                        pages    = math.floor(pages + 0.5),
+                        filepath = fp,
+                    }
+                end
+            end
+            stmt:close()
+        end
+    end)
+
+    if #books == 0 then
+        if use_cache then _cache.year_ago = false end
+        return nil
+    end
+
+    -- `to_ts` is exclusive (00:00 of the day after the window); subtract 12h so
+    -- the inclusive end date is immune to DST transitions.
+    local end_ts = to_ts - 43200
+    local res = {
+        from_ts    = from_ts,
+        to_ts      = end_ts,
+        date_range = _fmtFullDateRange(from_ts, end_ts),
+        books      = books,
+    }
+    if use_cache then _cache.year_ago = res end
     return res
 end
 

@@ -5,8 +5,10 @@
 -- intermediate image buffers.
 
 local AAPaint         = require("infra/sui_aa_paint")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local Device          = require("device")
 local Font            = require("ui/font")
+local FrameContainer  = require("ui/widget/container/framecontainer")
 local Geom            = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
@@ -15,6 +17,8 @@ local LineWidget      = require("ui/widget/linewidget")
 local RightContainer  = require("ui/widget/container/rightcontainer")
 local RoundedFrame    = require("infra/sui_backdrop").RoundedFrame
 local SUIStyle        = require("features/sui_style")
+local Text            = require("infra/sui_text")
+local TextBoxWidget   = require("ui/widget/textboxwidget")
 local UI              = require("infra/sui_core")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
@@ -1258,6 +1262,234 @@ function HubCharts.horizontalBars(opts)
         rows:paintTo(bb, x, y)
     end
     return container
+end
+
+-- ---------------------------------------------------------------------------
+-- "A Year Ago" card body (1 book = centered hero; 2+ books = uniform rows)
+-- ---------------------------------------------------------------------------
+
+local YEAR_AGO_MAX_ROWS = 3
+
+local function _formatYearAgoMeta(book)
+    local parts = {}
+    local dur = Text.formatDuration(book.secs or 0)
+    if dur and dur ~= "" then parts[#parts + 1] = dur end
+    local d = book.days or 0
+    if d > 0 then
+        parts[#parts + 1] = string.format(N_("%d day", "%d days", d), d)
+    end
+    local p = book.pages or 0
+    if p > 0 then
+        parts[#parts + 1] = string.format(N_("%d page", "%d pages", p), p)
+    end
+    return table.concat(parts, " · ")
+end
+
+local function _buildCoverBox(book, cov_w, cov_h)
+    local widget = nil
+    if type(book.filepath) == "string" and book.filepath ~= "" then
+        local ok_sh, SH = pcall(require, "modules/sui_module_books_shared")
+        if ok_sh and SH and type(SH.getBookCover) == "function" then
+            local ok_c, c = pcall(SH.getBookCover, book.filepath, cov_w, cov_h)
+            if ok_c and c then widget = c end
+        end
+    end
+    if not widget then
+        local ok_ph, Placeholder = pcall(require, "engines/sui_cover_placeholder")
+        if ok_ph and Placeholder and type(Placeholder.build) == "function" then
+            local border = SUIStyle.BADGE_BORDER_SZ
+            local inner_w = math.max(1, cov_w - 2 * border)
+            local inner_h = math.max(1, cov_h - 2 * border)
+            local ok_p, ph = pcall(Placeholder.build, inner_w, inner_h, book.title,
+                (book.authors and book.authors ~= "") and book.authors or nil)
+            if ok_p and ph then
+                widget = FrameContainer:new{
+                    bordersize = border,
+                    color      = SUIStyle.COLOR.text_primary,
+                    padding    = 0,
+                    margin     = 0,
+                    dimen      = Geom:new{ w = cov_w, h = cov_h },
+                    ph,
+                }
+            end
+        end
+    end
+    return widget or FrameContainer:new{
+        bordersize = SUIStyle.BORDER_SZ,
+        color      = SUIStyle.COLOR.gray,
+        padding    = 0,
+        margin     = 0,
+        dimen      = Geom:new{ w = cov_w, h = cov_h },
+        VerticalSpan:new{ width = cov_h },
+    }
+end
+
+--- Builds the inner body widget for the "A Year Ago" page inside a chartCard:
+---   - 1 book: centered vertical hero with large 2:3 cover, title, author, metrics.
+---   - 2+ books: uniform rows (up to 3) with left 2:3 cover thumbnails and
+---     title, author, and metrics on the right.
+--- opts: { w, h, SZ, books }
+function HubCharts.yearAgoContent(opts)
+    local w     = opts.w
+    local h     = opts.h
+    local SZ    = opts.SZ or UI.SZ
+    local books = opts.books or {}
+    if #books == 0 then return nil end
+
+    local face_title_hero = Font:getFace(SUIStyle.FACE_BOLD, SZ(SUIStyle.FS_H3 or SUIStyle.FS_BODY))
+    local face_title_row  = Font:getFace(SUIStyle.FACE_BOLD, SZ(SUIStyle.FS_BODY))
+    local face_sub        = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
+
+    if #books == 1 then
+        local book     = books[1]
+        local gap_cov  = SZ(Screen:scaleBySize(14))
+        local gap_line = SZ(Screen:scaleBySize(5))
+        local text_w   = math.min(w, SZ(Screen:scaleBySize(380)))
+
+        local title_w = TextBoxWidget:new{
+            text      = book.title or "",
+            face      = face_title_hero,
+            fgcolor   = SUIStyle.COLOR.text_primary,
+            alignment = "center",
+            width     = text_w,
+        }
+        local title_h = title_w:getSize().h
+
+        local auth_w, auth_h = nil, 0
+        if book.authors and book.authors ~= "" then
+            auth_w = UI.makeColoredText{
+                text                   = book.authors,
+                face                   = face_sub,
+                fgcolor                = UI.CLR_TEXT_SUB,
+                max_width              = text_w,
+                truncate_with_ellipsis = true,
+                padding                = 0,
+            }
+            auth_h = auth_w:getSize().h
+        end
+
+        local meta_w = UI.makeColoredText{
+            text                   = _formatYearAgoMeta(book),
+            face                   = face_sub,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = text_w,
+            truncate_with_ellipsis = true,
+            padding                = 0,
+        }
+        local meta_h = meta_w:getSize().h
+
+        local text_total_h = title_h + gap_line + meta_h
+        if auth_w then text_total_h = text_total_h + gap_line + auth_h end
+
+        local max_cov_h = math.min(
+            SZ(Screen:scaleBySize(220)),
+            math.max(SZ(Screen:scaleBySize(96)), h - text_total_h - gap_cov - SZ(Screen:scaleBySize(12)))
+        )
+        local cov_w = math.floor(max_cov_h * 2 / 3)
+        if cov_w > math.floor(w * 0.48) then
+            cov_w     = math.floor(w * 0.48)
+            max_cov_h = math.floor(cov_w * 3 / 2)
+        end
+
+        local cover = _buildCoverBox(book, cov_w, max_cov_h)
+
+        local stack = VerticalGroup:new{
+            align = "center",
+            cover,
+            VerticalSpan:new{ width = gap_cov },
+            title_w,
+        }
+        if auth_w then
+            stack[#stack + 1] = VerticalSpan:new{ width = gap_line }
+            stack[#stack + 1] = auth_w
+        end
+        stack[#stack + 1] = VerticalSpan:new{ width = gap_line }
+        stack[#stack + 1] = meta_w
+
+        return CenterContainer:new{
+            dimen = Geom:new{ w = w, h = h },
+            stack,
+        }
+    end
+
+    -- 2+ books: uniform horizontal rows (max 3) with left 2:3 cover thumbnails.
+    local shown    = math.min(#books, YEAR_AGO_MAX_ROWS)
+    local row_gap  = SZ(Screen:scaleBySize(14))
+    local sep_h    = SUIStyle.BORDER_SZ
+    local avail_h  = h - (shown - 1) * (row_gap + sep_h)
+    local max_rh   = SZ(Screen:scaleBySize(118))
+    local row_h    = math.max(SZ(Screen:scaleBySize(64)), math.min(max_rh, math.floor(avail_h / shown)))
+    local cov_h    = math.max(SZ(Screen:scaleBySize(56)), row_h - SZ(Screen:scaleBySize(4)))
+    local cov_w    = math.floor(cov_h * 2 / 3)
+    local col_gap  = SZ(Screen:scaleBySize(14))
+    local text_w   = math.max(SZ(Screen:scaleBySize(100)), w - cov_w - col_gap)
+    local line_gap = SZ(Screen:scaleBySize(4))
+
+    local rows = VerticalGroup:new{ align = "left" }
+    for i = 1, shown do
+        local book = books[i]
+        if i > 1 then
+            rows[#rows + 1] = VerticalSpan:new{ width = math.floor(row_gap / 2) }
+            rows[#rows + 1] = LineWidget:new{
+                dimen      = Geom:new{ w = w, h = sep_h },
+                background = SUIStyle.COLOR.gray_soft,
+            }
+            rows[#rows + 1] = VerticalSpan:new{ width = row_gap - math.floor(row_gap / 2) }
+        end
+
+        local cover = _buildCoverBox(book, cov_w, cov_h)
+
+        local title_w = UI.makeColoredText{
+            text                   = book.title or "",
+            face                   = face_title_row,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            max_width              = text_w,
+            truncate_with_ellipsis = true,
+            padding                = 0,
+        }
+
+        local info = VerticalGroup:new{
+            align = "left",
+            title_w,
+        }
+        if book.authors and book.authors ~= "" then
+            info[#info + 1] = VerticalSpan:new{ width = line_gap }
+            info[#info + 1] = UI.makeColoredText{
+                text                   = book.authors,
+                face                   = face_sub,
+                fgcolor                = UI.CLR_TEXT_SUB,
+                max_width              = text_w,
+                truncate_with_ellipsis = true,
+                padding                = 0,
+            }
+        end
+        info[#info + 1] = VerticalSpan:new{ width = line_gap }
+        info[#info + 1] = UI.makeColoredText{
+            text                   = _formatYearAgoMeta(book),
+            face                   = face_sub,
+            fgcolor                = SUIStyle.COLOR.text_primary,
+            bold                   = true,
+            max_width              = text_w,
+            truncate_with_ellipsis = true,
+            padding                = 0,
+        }
+
+        rows[#rows + 1] = HorizontalGroup:new{
+            align = "center",
+            cover,
+            HorizontalSpan:new{ width = col_gap },
+            LeftContainer:new{
+                dimen = Geom:new{ w = text_w, h = cov_h },
+                info,
+            },
+        }
+    end
+
+    return CenterContainer:new{
+        dimen = Geom:new{ w = w, h = h },
+        rows,
+    }
 end
 
 return HubCharts
