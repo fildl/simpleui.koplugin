@@ -678,7 +678,7 @@ local function _appendSubgroupFolders(fc, bim, base_dir, filter_state, collate, 
         if key ~= false then sizes[key] = count end
     end
     local total  = #MetadataSource.getValidRows(bim, base_dir, filter_state, variant, accept)
-    local min_size = (entry_dim == "nationality") and 1 or nil
+    local min_size = (dimension == "author") and 1 or nil
     local groups = FilterState.selectGroups(sizes, total, min_size)
 
     local values = MetadataSource.getFacetValues(bim, base_dir, dimension, filter_state, false)
@@ -957,7 +957,7 @@ local function _installPatches()
                 local leaf    = trail[#trail] and trail[#trail].dimension
                 local entry_dim = FilterState.entryDimension(filter_state)
 
-                if entry_dim == "nationality" and #fls > 1 then
+                if entry_dim == "nationality" and leaf ~= "series" and #fls > 1 then
                     table.sort(fls, function(a, b)
                         local ya, yb = a.pub_year, b.pub_year
                         if ya and yb and ya ~= yb then
@@ -975,7 +975,7 @@ local function _installPatches()
                     table.sort(fls, fc:getSortingFunction(collate, reverse))
                 end
 
-                if entry_dim == "nationality" and leaf == "nationality" and #dirs > 1 then
+                if entry_dim == "nationality" and (leaf == "nationality" or leaf == "author") and #dirs > 1 then
                     table.sort(dirs, function(a, b)
                         local ya, yb = a.first_year, b.first_year
                         if ya and yb and ya ~= yb then

@@ -125,7 +125,12 @@ function M.setCoverMode(v) SUISettings:saveSetting(SK.cover_mode, v)            
 -- Virtual series folders in the mosaic, enabled per browse mode (see
 -- sui_library_browse.MODES): "normal" is the filesystem view.
 local function _seriesGroupingKey(mode) return SK.series_grouping .. "_" .. mode end
-function M.getSeriesGrouping(mode)    return SUISettings:isTrue(_seriesGroupingKey(mode)) end
+function M.getSeriesGrouping(mode)
+    if mode == "nationality" then
+        return SUISettings:nilOrTrue(_seriesGroupingKey(mode))
+    end
+    return SUISettings:isTrue(_seriesGroupingKey(mode))
+end
 function M.setSeriesGrouping(mode, v) _setFlag(_seriesGroupingKey(mode), v)               end
 
 -- Placeholder cover for folders with no direct ebooks.

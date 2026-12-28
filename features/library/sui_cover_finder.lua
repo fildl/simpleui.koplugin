@@ -133,20 +133,27 @@ end
 
 local _DOT_COVER_EXTS = { ".jpg", ".jpeg", ".png", ".webp", ".gif" }
 CoverFinder.DOT_COVER_EXTS = _DOT_COVER_EXTS
-local _COVER_EXTS = { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".JPG", ".JPEG", ".PNG" }
+local _COVER_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".JPG", ".JPEG", ".PNG",
+    ".cover", ".COVER", ".cover.jpg", ".cover.jpeg", ".cover.png", ".cover.webp",
+}
 
--- Returns the path to a .cover.* file in dir_path, or nil.
+-- Returns the path to a .cover or .cover.* file in dir_path, or nil.
 function CoverFinder.findDotCover(dir_path)
     local mtime  = lfs.attributes(dir_path, "modification")
     local cached = _dot_covers.get(dir_path)
     if cached and cached.mtime == mtime then return cached.file or nil end
 
     local base, found = dir_path .. "/.cover", false
-    for i = 1, #_COVER_EXTS do
-        local fname = base .. _COVER_EXTS[i]
-        if lfs.attributes(fname, "mode") == "file" then
-            found = fname
-            break
+    if lfs.attributes(base, "mode") == "file" then
+        found = base
+    else
+        for i = 1, #_COVER_EXTS do
+            local fname = base .. _COVER_EXTS[i]
+            if lfs.attributes(fname, "mode") == "file" then
+                found = fname
+                break
+            end
         end
     end
     _dot_covers.set(dir_path, { mtime = mtime, file = found })
@@ -255,19 +262,30 @@ function CoverFinder.findCustomCover(dir_path, entry)
         if found then break end
     end
 
-    -- Directory scan fallback (fuzzy match in covers/<dimension>)
-    if not found and dimension then
+    -- Directory scan fallback (fuzzy match in covers/<dimension>, .covers/<dimension>,
+    -- covers/, and .covers/ — handles case, spaces/underscores, and .cover/.cover.*).
+    if not found then
+        local scan_dirs = {}
         for _, bdir in ipairs(base_dirs) do
-            local dpath = bdir .. "/covers/" .. dimension
+            if dimension then
+                scan_dirs[#scan_dirs + 1] = bdir .. "/covers/" .. dimension
+                scan_dirs[#scan_dirs + 1] = bdir .. "/.covers/" .. dimension
+            end
+            scan_dirs[#scan_dirs + 1] = bdir .. "/covers"
+            scan_dirs[#scan_dirs + 1] = bdir .. "/.covers"
+        end
+        for _, dpath in ipairs(scan_dirs) do
             if lfs.attributes(dpath, "mode") == "directory" then
                 for fname in lfs.dir(dpath) do
                     if fname ~= "." and fname ~= ".." then
                         local f_lower = fname:lower()
-                        local f_base = f_lower:match("^(.+)%.[^%.]+$") or f_lower
+                        local f_base  = f_lower:match("^(.+)%.[^%.]+$") or f_lower
                         local f_base2 = f_base:match("^(.+)%.[^%.]+$") or f_base
                         for _, v in ipairs(variants) do
                             local vl = v:lower()
-                            if f_base == vl or f_base2 == vl or f_base:gsub("_", " ") == vl then
+                            if f_base == vl or f_base2 == vl
+                                    or f_base:gsub("_", " ") == vl
+                                    or f_base2:gsub("_", " ") == vl then
                                 local full = dpath .. "/" .. fname
                                 if lfs.attributes(full, "mode") == "file" then
                                     found = full
