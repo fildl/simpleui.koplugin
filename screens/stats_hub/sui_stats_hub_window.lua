@@ -1,7 +1,8 @@
 -- sui_stats_hub_window.lua — Simple UI
 -- Isolated "Stats" hub window inspired by Kograph, tailored for e-ink:
 -- Overview (KPIs, Cumulative Pages, Monthly Reading),
--- Books (Books Completed, Bought vs Read, Book Lengths, Languages, Nationalities),
+-- Books (Books Completed, Bought vs Read, Book Lengths, Fiction vs Non-Fiction,
+-- Languages, Nationalities),
 -- Calendar (3x4 Reading Calendar, Streaks + Streak Lengths),
 -- Habits (This Week vs Last Week, By Day of Week, Time of Day, Daily Duration).
 
@@ -67,40 +68,8 @@ function M.show(opts)
         end
     end
 
-    -- Opens a compact menu to reach SimpleUI's original statistics windows.
-    local function openClassicViewsMenu(anchor_widget)
-        local anchor = anchor_widget and anchor_widget.dimen
-        if not anchor then return end
-        local items = {
-            {
-                text   = _("Finished Books"),
-                on_tap = function()
-                    local year = type(selected_period) == "number" and selected_period or nil
-                    openClassicView("finished_books", year and { initial_year = year } or nil)
-                end,
-            },
-            {
-                text   = _("Reading Insights (Classic)"),
-                on_tap = function() openClassicView("insights") end,
-            },
-            {
-                text   = _("Streak Details"),
-                on_tap = function() openClassicView("streak") end,
-            },
-            {
-                text   = _("Reading Heatmap"),
-                on_tap = function() openClassicView("heatmap") end,
-            },
-        }
-        SUIWindow.ActionMenu{
-            anchor = anchor,
-            items  = items,
-            align  = "right",
-        }
-    end
-
-    -- Fixed header below the title bar: Period dropdown + quick classic views
-    -- button on top, pill TabStrip right underneath, then a single hairline.
+    -- Fixed header below the title bar: Period dropdown on top, pill TabStrip
+    -- right underneath.
     local function buildHeader(ctx)
         local SZ      = ctx.SZ
         local inner_w = ctx.inner_w
@@ -116,22 +85,10 @@ function M.show(opts)
             end,
         }
 
-        local menu_btn
-        menu_btn = SUIWindow.SquareButton{
-            glyph  = SUIStyle.icon("list"),
-            on_tap = function() openClassicViewsMenu(menu_btn) end,
-        }
-
-        local top_h = math.max(dropdown:getSize().h, menu_btn:getSize().h)
-        local top_row = OverlapGroup:new{ dimen = Geom:new{ w = inner_w, h = top_h } }
-
-        local dd_sz = dropdown:getSize()
-        dropdown.overlap_offset = { 0, math.floor((top_h - dd_sz.h) / 2) }
+        local dd_sz   = dropdown:getSize()
+        local top_row = OverlapGroup:new{ dimen = Geom:new{ w = inner_w, h = dd_sz.h } }
+        dropdown.overlap_offset = { 0, 0 }
         top_row[#top_row + 1] = dropdown
-
-        local btn_sz = menu_btn:getSize()
-        menu_btn.overlap_offset = { inner_w - btn_sz.w, math.floor((top_h - btn_sz.h) / 2) }
-        top_row[#top_row + 1] = menu_btn
 
         local tab_face = Font:getFace(SUIStyle.FACE_REGULAR, SZ(SUIStyle.FS_DETAIL))
         local tab_surface = TAB_STYLE == "pill" and {
@@ -439,6 +396,33 @@ function M.show(opts)
         }
     end
 
+    local function buildFictionCard(cm, SZ)
+        local data = Data.getFictionSplit(selected_period)
+        if not data or #data.items == 0 then return nil end
+
+        local content_w = cm.content_w
+        local chart = HubCharts.languageBreakdown{
+            w     = content_w,
+            h     = cm.plot_h,
+            SZ    = SZ,
+            items = data.items,
+            color = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+        }
+        if not chart then return nil end
+
+        local books_str = string.format(N_("%s book", "%s books", data.total_books),
+            Data.fmtCount(data.total_books))
+
+        return HubCharts.chartCard{
+            metrics = cm,
+            SZ      = SZ,
+            title   = _("Fiction vs Non-Fiction"),
+            icon    = "book",
+            chart   = chart,
+            footer  = makeCaption(books_str, content_w, SZ, false),
+        }
+    end
+
     local function buildLanguagesCard(cm, SZ)
         local data = Data.getLanguages(selected_period)
         if not data or #data.items == 0 then return nil end
@@ -611,6 +595,7 @@ function M.show(opts)
         appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildBoughtVsReadCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildBookLengthsCard(cm, SZ), false)
+        appendFullPageCard(blocks, cm.top_gap, buildFictionCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), false)
 

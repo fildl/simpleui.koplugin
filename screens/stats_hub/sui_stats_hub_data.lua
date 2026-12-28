@@ -1721,6 +1721,75 @@ function Data.getBoughtVsRead(period)
 end
 
 -- ---------------------------------------------------------------------------
+-- Step 14: Fiction vs Non-Fiction (Finished books matched against `#fiction`)
+-- ---------------------------------------------------------------------------
+
+--- Returns Fiction vs Non-Fiction share-bar data for Finished books in `period`:
+---   items        { { label, count, pct, is_unknown }, ... }
+---   total_books  number
+function Data.getFictionSplit(period)
+    local key = "fiction_split_" .. tostring(period)
+    if _cache[key] ~= nil then return _cache[key] or nil end
+
+    pcall(Acquired.install)
+    local maps = Acquired.getAllFiction()
+    local by_path, by_fname, by_title = maps.by_path, maps.by_fname, maps.by_title
+
+    local fiction_cnt    = 0
+    local nonfiction_cnt = 0
+    local unknown_cnt    = 0
+
+    local total_books = _iterFinishedBooks(period, function(book, c)
+        local fic = nil
+        if type(book.filepath) == "string" and book.filepath ~= "" then
+            local np = book.filepath:gsub("\\", "/"):gsub("^/+", ""):lower()
+            fic = by_path[np]
+            if not fic then
+                local fn = np:match("([^/]+)$")
+                if fn then fic = by_fname[fn] end
+            end
+        end
+        if not fic and type(book.title) == "string" and book.title ~= "" then
+            local nt = book.title:match("^%s*(.-)%s*$"):lower()
+            if nt ~= "" then fic = by_title[nt] end
+        end
+
+        if fic == "fiction" then
+            fiction_cnt = fiction_cnt + c
+        elseif fic == "nonfiction" then
+            nonfiction_cnt = nonfiction_cnt + c
+        else
+            unknown_cnt = unknown_cnt + c
+        end
+    end)
+
+    if total_books <= 0 then
+        _cache[key] = false
+        return nil
+    end
+
+    local known = {}
+    if fiction_cnt > 0 then
+        known[#known + 1] = { label = _("Fiction"), count = fiction_cnt, is_unknown = false }
+    end
+    if nonfiction_cnt > 0 then
+        known[#known + 1] = { label = _("Non-Fiction"), count = nonfiction_cnt, is_unknown = false }
+    end
+
+    local items = _rankBuckets(known, unknown_cnt, 2)
+    for _, item in ipairs(items) do
+        item.pct = math.floor((item.count / total_books) * 100 + 0.5)
+    end
+
+    local res = {
+        items       = items,
+        total_books = total_books,
+    }
+    _cache[key] = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
 -- Formatting helpers
 -- ---------------------------------------------------------------------------
 

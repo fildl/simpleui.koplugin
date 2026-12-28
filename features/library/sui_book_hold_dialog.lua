@@ -361,6 +361,50 @@ local function purchaseDateItem(ctx)
     }
 end
 
+local function fictionItem(ctx)
+    local Acquired = require("screens/stats_hub/sui_stats_hub_acquired")
+    local title    = bookTitle(ctx.path)
+    local cur_fic  = Acquired.getBookFiction(ctx.path, title)
+    local display_val = cur_fic == "fiction" and _("Fiction")
+        or (cur_fic == "nonfiction" and _("Non-Fiction") or "—")
+
+    local function applyChoice(val)
+        Acquired.setBookFiction(ctx.path, title, val)
+        if ctx.refresh then ctx.refresh() end
+    end
+
+    return {
+        text     = _("Fiction / Non-Fiction"),
+        value    = display_val,
+        sui_icon = "book",
+        callback = function()
+            ctx.close()
+            require("engines/sui_action_sheet").pick{
+                name  = "sui_win_fiction_picker",
+                title = _("Fiction / Non-Fiction"),
+                icon  = "book",
+                items = {
+                    {
+                        text     = _("Fiction"),
+                        checked  = cur_fic == "fiction",
+                        callback = function() applyChoice("fiction") end,
+                    },
+                    {
+                        text     = _("Non-Fiction"),
+                        checked  = cur_fic == "nonfiction",
+                        callback = function() applyChoice("nonfiction") end,
+                    },
+                    {
+                        text     = _("Not set"),
+                        checked  = cur_fic == nil,
+                        callback = function() applyChoice(nil) end,
+                    },
+                },
+            }
+        end,
+    }
+end
+
 -- Rows registered through FileManager:addFileDialogButtons.
 local function registeredRows(ctx)
     local rows = {}
@@ -390,6 +434,7 @@ local function listRows(ctx, registered, delete)
     if ctx.is_book then
         Rows.pushRow(rows, pubYearItem(ctx))
         Rows.pushRow(rows, purchaseDateItem(ctx))
+        Rows.pushRow(rows, fictionItem(ctx))
     end
 
     for _i, row in ipairs(registered) do

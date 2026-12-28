@@ -65,6 +65,46 @@ function M.parseDateOrYear(raw)
     return nil, nil
 end
 
+--- Normalizes a Calibre `#fiction` (Yes/No boolean) or text category value into
+--- "fiction" | "nonfiction" | nil.
+function M.normalizeFiction(raw)
+    if raw == true then return "fiction" end
+    if raw == false then return "nonfiction" end
+    if type(raw) == "number" then
+        if raw == 1 then return "fiction" end
+        if raw == 0 then return "nonfiction" end
+        return nil
+    end
+    if type(raw) ~= "string" then return nil end
+    local s = raw:match("^%s*(.-)%s*$"):lower()
+    if s == "" or s == "none" or s == "null" or s == "unknown" then return nil end
+    if s == "true" or s == "yes" or s == "y" or s == "1" or s == "fiction" or s == "narrativa" then
+        return "fiction"
+    end
+    if s == "false" or s == "no" or s == "n" or s == "0"
+            or s == "non-fiction" or s == "nonfiction" or s == "non fiction" or s == "saggistica" then
+        return "nonfiction"
+    end
+    return nil
+end
+
+-- Extracts `#fiction` from a raw Calibre book table (`user_metadata["#fiction"]`).
+local function _extractRawFiction(book)
+    if type(book) ~= "table" then return nil end
+    local um = book.user_metadata or (type(book.metadata) == "table" and book.metadata.user_metadata)
+    if type(um) == "table" then
+        local col = um["#fiction"] or um["fiction"]
+        if type(col) == "table" then
+            return col["#value#"]
+        elseif col ~= nil then
+            return col
+        end
+    end
+    if book["#fiction"] ~= nil then return book["#fiction"] end
+    if book.fiction ~= nil then return book.fiction end
+    return nil
+end
+
 -- Extracts `timestamp` from a raw Calibre book table (supports both top-level
 -- built-in `timestamp` and custom-column `user_metadata["#timestamp"]`).
 local function _extractRawTimestamp(book)
@@ -129,12 +169,13 @@ local function _openStore()
     return nil
 end
 
---- Records a raw Calibre book table into the persistent acquired-books ledger.
+--- Records a raw Calibre book table (`timestamp` and/or `#fiction`) into the
+--- persistent ledger without clobbering manual on-device overrides.
 --- Returns true if stored/updated, false otherwise.
 function M.recordBook(book)
-    local raw_ts = _extractRawTimestamp(book)
-    local year, day = M.parseTimestamp(raw_ts)
-    if not year then return false end
+    local year, day = M.parseTimestamp(_extractRawTimestamp(book))
+    local fic       = M.normalizeFiction(_extractRawFiction(book))
+    if not year and not fic then return false end
 
     local key = M.bookKey(book)
     if not key then return false end
@@ -145,21 +186,35 @@ function M.recordBook(book)
     local books = store:readSetting(DATA_KEY)
     if type(books) ~= "table" then books = {} end
 
-    local existing = books[key]
-    if existing and not existing.excluded and existing.date == day and existing.year == year then
-        return false
-    end
-    -- Respect an explicit manual exclusion/override previously set on the Kindle.
-    if existing and existing.manual then
-        return false
+    local existing = type(books[key]) == "table" and books[key] or {}
+    local changed  = false
+
+    if year and not existing.manual then
+        if existing.excluded or existing.date ~= day or existing.year ~= year then
+            existing.year     = year
+            existing.date     = day
+            existing.excluded = nil
+            changed = true
+        end
     end
 
+    if fic and not existing.fiction_manual then
+        if existing.fiction ~= fic then
+            existing.fiction = fic
+            changed = true
+        end
+    end
+
+    if not changed then return false end
+
     local title = book.title or (type(book.metadata) == "table" and book.metadata.title) or ""
-    books[key] = {
-        year  = year,
-        date  = day,
-        title = type(title) == "string" and title or "",
-    }
+    if type(title) == "string" and title ~= "" then
+        existing.title = title
+    elseif existing.title == nil then
+        existing.title = ""
+    end
+
+    books[key] = existing
     store:saveSetting(DATA_KEY, books)
     pcall(store.flush, store)
     return true
@@ -381,12 +436,81 @@ function M.getAllDates()
     }
 end
 
+--- Returns fast lookup maps of normalized Fiction/Non-Fiction values
+--- ("fiction" | "nonfiction") across the persistent ledger and metadata.calibre:
+---   { by_path = ..., by_fname = ..., by_title = ... }
+function M.getAllFiction()
+    local by_path, by_fname, by_title = {}, {}, {}
+    local cleared_keys = {}
+
+    local function indexPathKey(k, val)
+        if type(k) ~= "string" or k:sub(1, 5) ~= "path:" then return end
+        local np = k:sub(6)
+        local fn = np:match("([^/]+)$")
+        if not by_path[np] then by_path[np] = val end
+        if fn and not by_fname[fn] then by_fname[fn] = val end
+    end
+
+    -- 1. Persistent ledger (manual on-device overrides take precedence).
+    local store = _openStore()
+    if store then
+        local books = store:readSetting(DATA_KEY)
+        if type(books) == "table" then
+            for key, entry in pairs(books) do
+                if type(entry) == "table" then
+                    if entry.fiction_cleared then
+                        cleared_keys[key] = true
+                    else
+                        local fic = M.normalizeFiction(entry.fiction)
+                        if fic then
+                            cleared_keys[key] = true -- prevent calibre fallback from overriding
+                            indexPathKey(key, fic)
+                            local nt = _normTitle(entry.title)
+                            if nt and not by_title[nt] then by_title[nt] = fic end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Merge `#fiction` present in metadata.calibre files on device.
+    for _, fp in ipairs(_findMetadataCalibreFiles()) do
+        local raw  = _loadJsonFile(fp)
+        local list = type(raw) == "table" and (raw.books or raw) or nil
+        if type(list) == "table" then
+            for _, b in ipairs(list) do
+                local key = M.bookKey(b)
+                if key and not cleared_keys[key] then
+                    local fic = M.normalizeFiction(_extractRawFiction(b))
+                    if fic then
+                        local lp = _normPath(b.lpath)
+                        local nt = _normTitle(b.title)
+                        if lp then
+                            if not by_path[lp] then by_path[lp] = fic end
+                            local fn = lp:match("([^/]+)$")
+                            if fn and not by_fname[fn] then by_fname[fn] = fic end
+                        end
+                        if nt and not by_title[nt] then by_title[nt] = fic end
+                    end
+                end
+            end
+        end
+    end
+
+    return {
+        by_path  = by_path,
+        by_fname = by_fname,
+        by_title = by_title,
+    }
+end
+
 -- ---------------------------------------------------------------------------
 -- Manual On-Device Read/Write Helpers (Book Hold Dialog)
 -- ---------------------------------------------------------------------------
 
 -- Finds a matching Calibre metadata entry for `filepath` / `title`, returning
--- `cal_key, cal_year, cal_day` if present in any metadata.calibre file.
+-- `cal_key, cal_year, cal_day, cal_fic` if present in any metadata.calibre file.
 local function _findCalibreMatch(filepath, title)
     local np    = _normPath(filepath)
     local fname = np and np:match("([^/]+)$") or nil
@@ -401,7 +525,8 @@ local function _findCalibreMatch(filepath, title)
                 local lp = _normPath(b.lpath)
                 if lp and np and (np == lp or np:sub(-(#lp + 1)) == "/" .. lp) then
                     local y, d = M.parseTimestamp(_extractRawTimestamp(b))
-                    return M.bookKey(b), y, d
+                    local fic  = M.normalizeFiction(_extractRawFiction(b))
+                    return M.bookKey(b), y, d, fic
                 end
                 if not title_match and nt and _normTitle(b.title) == nt then
                     title_match = b
@@ -411,11 +536,12 @@ local function _findCalibreMatch(filepath, title)
             end
             if title_match then
                 local y, d = M.parseTimestamp(_extractRawTimestamp(title_match))
-                return M.bookKey(title_match), y, d
+                local fic  = M.normalizeFiction(_extractRawFiction(title_match))
+                return M.bookKey(title_match), y, d, fic
             end
         end
     end
-    return nil, nil, nil
+    return nil, nil, nil, nil
 end
 
 -- Resolves the canonical storage key for a book on device, reusing any existing
@@ -468,8 +594,14 @@ function M.getBookDate(filepath, title)
     return nil, nil
 end
 
---- Manually sets or clears the purchase date for the book at `filepath`.
---- `raw_text` may be "YYYY-MM-DD", "YYYY", or "" / nil (removes/excludes book).
+local function _entryIsEmpty(e)
+    return type(e) ~= "table"
+        or (e.year == nil and e.date == nil and not e.excluded
+            and e.fiction == nil and not e.fiction_cleared)
+end
+
+--- Manually sets or clears the purchase date for the book at `filepath`,
+--- preserving any Fiction/Non-Fiction value stored on the same record.
 function M.setBookDate(filepath, title, raw_text)
     local store = _openStore()
     if not store then return false end
@@ -481,24 +613,85 @@ function M.setBookDate(filepath, title, raw_text)
     local key = _resolveKey(books, filepath, title, cal_key)
     if not key then return false end
 
+    local entry = type(books[key]) == "table" and books[key] or {}
     local clean = type(raw_text) == "string" and (raw_text:match("^%s*(.-)%s*$") or "") or ""
     if clean == "" then
+        entry.year = nil
+        entry.date = nil
         if cal_y then
-            -- Keep a tombstone so metadata.calibre does not re-add it.
-            books[key] = { excluded = true, manual = true, title = type(title) == "string" and title or "" }
+            entry.excluded = true
+            entry.manual   = true
         else
-            books[key] = nil
+            entry.excluded = nil
+            entry.manual   = nil
         end
     else
         local y, d = M.parseDateOrYear(clean)
         if not y then return false end
-        books[key] = {
-            year   = y,
-            date   = d,
-            title  = type(title) == "string" and title or "",
-            manual = true,
-        }
+        entry.year     = y
+        entry.date     = d
+        entry.excluded = nil
+        entry.manual   = true
     end
+
+    if type(title) == "string" and title ~= "" then entry.title = title end
+    books[key] = _entryIsEmpty(entry) and nil or entry
+
+    store:saveSetting(DATA_KEY, books)
+    pcall(store.flush, store)
+    return true
+end
+
+--- Returns "fiction" | "nonfiction" | nil for the book at `filepath`.
+function M.getBookFiction(filepath, title)
+    local cal_key, _y, _d, cal_fic = _findCalibreMatch(filepath, title)
+    local store = _openStore()
+    local books = store and store:readSetting(DATA_KEY)
+    if type(books) ~= "table" then books = {} end
+
+    local key   = _resolveKey(books, filepath, title, cal_key)
+    local entry = key and books[key]
+    if type(entry) == "table" then
+        if entry.fiction_cleared then return nil end
+        local fic = M.normalizeFiction(entry.fiction)
+        if fic then return fic end
+    end
+    return cal_fic
+end
+
+--- Manually sets ("fiction" | "nonfiction") or clears (nil / "") the
+--- Fiction/Non-Fiction flag for the book at `filepath`, preserving any
+--- purchase date stored on the same record.
+function M.setBookFiction(filepath, title, val)
+    local store = _openStore()
+    if not store then return false end
+
+    local books = store:readSetting(DATA_KEY)
+    if type(books) ~= "table" then books = {} end
+
+    local cal_key, _y, _d, cal_fic = _findCalibreMatch(filepath, title)
+    local key = _resolveKey(books, filepath, title, cal_key)
+    if not key then return false end
+
+    local entry = type(books[key]) == "table" and books[key] or {}
+    local fic   = M.normalizeFiction(val)
+    if not fic then
+        entry.fiction = nil
+        if cal_fic then
+            entry.fiction_cleared = true
+            entry.fiction_manual  = true
+        else
+            entry.fiction_cleared = nil
+            entry.fiction_manual  = nil
+        end
+    else
+        entry.fiction         = fic
+        entry.fiction_cleared = nil
+        entry.fiction_manual  = true
+    end
+
+    if type(title) == "string" and title ~= "" then entry.title = title end
+    books[key] = _entryIsEmpty(entry) and nil or entry
 
     store:saveSetting(DATA_KEY, books)
     pcall(store.flush, store)
