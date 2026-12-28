@@ -526,9 +526,94 @@ function MetadataSource.getFolderSeries(bim, dir)
 end
 
 -- Resolved rows for every book under base_dir: bookinfo rows in
--- (directory, filename) order, then Calibre-only books in path order.
+-- (directory, filename) order, then Calibre-only books in path order, then
+-- books on disk absent from bookinfo_cache (e.g. just edited via KOReader's
+-- "Edit book metadata", which calls deleteBookInfo to invalidate the cache).
 -- Calibre stamp each cached row list was resolved under, kept with the list.
-local _rows_calibre = setmetatable({}, { __mode = "k" })
+local _rows_calibre     = setmetatable({}, { __mode = "k" })
+local _bg_extract_queued = {}
+
+function MetadataSource.forgetQueuedExtract(filepath)
+    if filepath then
+        _bg_extract_queued[filepath] = nil
+    else
+        _bg_extract_queued = {}
+    end
+end
+
+local function cleanSidecarProp(v)
+    if type(v) == "string" then
+        if v == "" or v == "N/A" then return nil end
+        return v
+    end
+    return v
+end
+
+local function pickProp(custom_props, doc_props, key)
+    if custom_props and custom_props[key] ~= nil then
+        return cleanSidecarProp(custom_props[key])
+    end
+    if doc_props and doc_props[key] ~= nil then
+        return cleanSidecarProp(doc_props[key])
+    end
+    return nil
+end
+
+-- Reads metadata from a book's KOReader sidecar (custom_metadata.lua, or
+-- metadata.<ext>.lua when no custom_metadata exists) without creating files.
+local function readSidecarRow(fullpath, fname)
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if not (ok_ds and DocSettings and type(DocSettings.openSettingsFile) == "function") then
+        return nil, false
+    end
+
+    local custom_props, doc_props
+    local has_sidecar = false
+
+    if type(DocSettings.findCustomMetadataFile) == "function" then
+        local ok_cf, cmf = pcall(DocSettings.findCustomMetadataFile, DocSettings, fullpath)
+        if ok_cf and cmf then
+            local ok_cs, cs = pcall(DocSettings.openSettingsFile, cmf)
+            if ok_cs and cs then
+                has_sidecar  = true
+                custom_props = cs:readSetting("custom_props")
+                doc_props    = cs:readSetting("doc_props")
+            end
+        end
+    end
+
+    if not doc_props and type(DocSettings.findSidecarFile) == "function" then
+        local ok_sf, scf = pcall(DocSettings.findSidecarFile, DocSettings, fullpath)
+        if ok_sf and scf then
+            local ok_ss, ss = pcall(DocSettings.openSettingsFile, scf)
+            if ok_ss and ss then
+                has_sidecar = true
+                doc_props   = ss:readSetting("doc_props")
+            end
+        end
+    end
+
+    if not has_sidecar then return nil, false end
+
+    local title        = pickProp(custom_props, doc_props, "title")
+    local authors      = pickProp(custom_props, doc_props, "authors")
+    local series       = pickProp(custom_props, doc_props, "series")
+    local series_index = tonumber(pickProp(custom_props, doc_props, "series_index"))
+    local keywords     = pickProp(custom_props, doc_props, "keywords")
+
+    if not (title or authors or series or keywords) then
+        return nil, true
+    end
+
+    return {
+        fullpath, fname,
+        title        = title,
+        authors      = authors,
+        series       = series,
+        series_index = series_index,
+        keywords     = keywords,
+    }, true
+end
 
 local function fetchScopeRows(bim, base_dir)
     local cal_stamp = calibreStamp(base_dir)
@@ -567,9 +652,51 @@ local function fetchScopeRows(bim, base_dir)
                 }
                 resolveRow(row)
                 rows[#rows + 1] = row
+                seen[fullpath] = true
             end
         end
     end
+
+    -- Fallback for books on disk missing from bookinfo_cache.sqlite3 (for
+    -- example after "Edit book metadata" calls BookInfoManager:deleteBookInfo
+    -- while browsing a virtual Library view). Reads sidecar/custom_metadata
+    -- immediately so the book never vanishes, and schedules background
+    -- re-extraction so bookinfo_cache.sqlite3 self-heals.
+    local ok_ls, LibraryScan = pcall(require, "engines/sui_library_scan")
+    if ok_ls and LibraryScan and type(LibraryScan.getFileList) == "function" then
+        local ok_fl, disk_files = pcall(LibraryScan.getFileList, base_dir)
+        if ok_fl and type(disk_files) == "table" then
+            local to_extract = {}
+            for _, fullpath in ipairs(disk_files) do
+                if not seen[fullpath] then
+                    local fname = fullpath:match("([^/]+)$")
+                    if fname then
+                        local row, has_sidecar = readSidecarRow(fullpath, fname)
+                        if row then
+                            local cal = cal_index and (cal_index[fullpath] or cal_index[fname])
+                            resolveRow(row, cal)
+                            rows[#rows + 1] = row
+                            seen[fullpath] = true
+                        end
+                        if not _bg_extract_queued[fullpath]
+                                and (has_sidecar or not fname:lower():match("%.txt$")) then
+                            _bg_extract_queued[fullpath] = true
+                            to_extract[#to_extract + 1] = { filepath = fullpath }
+                        end
+                    end
+                end
+            end
+            if #to_extract > 0 and bim and type(bim.extractInBackground) == "function" then
+                local ok_uim, UIManager = pcall(require, "ui/uimanager")
+                if ok_uim and UIManager and type(UIManager.nextTick) == "function" then
+                    UIManager:nextTick(function()
+                        pcall(bim.extractInBackground, bim, to_extract)
+                    end)
+                end
+            end
+        end
+    end
+
     _rows_calibre[rows] = cal_stamp
     return rows
 end

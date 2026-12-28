@@ -1307,6 +1307,27 @@ local function _removeTitleBarPathPatch()
     if FM then HookState.release(FM, TITLEBAR_STATE) end
 end
 
+local _bookinfo_listener_installed = false
+
+local function _installBookInfoListener()
+    local ok_cfg, SUIConfig = pcall(require, "infra/sui_config")
+    if not (ok_cfg and SUIConfig) then return end
+    if type(SUIConfig.getBookInfoManager) == "function" then
+        pcall(SUIConfig.getBookInfoManager)
+    end
+    if _bookinfo_listener_installed or type(SUIConfig.onBookInfoChanged) ~= "function" then
+        return
+    end
+    _bookinfo_listener_installed = true
+    SUIConfig.onBookInfoChanged(function(filepath, method)
+        if method == "deleteBookInfo" then
+            MetadataSource.forgetQueuedExtract(filepath)
+            MetadataSource.clearCache()
+            FolderCovers.invalidateItemTableCache()
+        end
+    end)
+end
+
 -- ---------------------------------------------------------------------------
 -- Public install / uninstall
 -- ---------------------------------------------------------------------------
@@ -1316,6 +1337,7 @@ function M.install()
         _installPatches()
         _installFMSafetyPatches()
         _installTitleBarPathPatch()
+        _installBookInfoListener()
         SortSheet.install()
         TabViews.install()
     end)
