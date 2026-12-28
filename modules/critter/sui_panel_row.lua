@@ -5,6 +5,8 @@
 -- its position and scale are the panel's own, under the bar's prefix.
 -- The statistics are the ones already in memory for today: none is read here.
 
+local Focus       = require("engines/sui_focus")
+local MenuHooks   = require("infra/sui_menu_hooks")
 local UIManager   = require("ui/uimanager")
 local SUISettings = require("infra/sui_store")
 local VirtualPaths = require("infra/sui_virtual_paths")
@@ -42,7 +44,7 @@ local function openBook(touch_menu, filepath)
 end
 
 -- Opens the settings of the row in a window: the row's own and, apart, the
--- critter's. Closes the menu `touch_menu` first.
+-- critter's. Closes the menu `touch_menu` and its bottom menu first.
 local function openSettings(touch_menu)
     local SUIWindow = require("engines/sui_window")
     local function buildRoot(ctx)
@@ -63,30 +65,30 @@ local function openSettings(touch_menu)
         screens        = SUIWindow.makeSettingsScreens(buildRoot),
         position       = "bottom",
     }
-    touch_menu:onClose()
+    MenuHooks.closeMenus(touch_menu)
     win:show()
 end
 
--- The row for a panel `width` wide, nil when it is off. Registers its tap
--- target in `refs.buttons` and its focus stop in `refs.focus_rows`.
-function M.build(touch_menu, refs, width)
+-- The row for a panel `width` wide, nil when it is off. `landscape_factor`
+-- overrides the module's landscape reduction. Registers its tap target in
+-- `refs.buttons` and its focus stop in `refs.focus_rows`.
+function M.build(touch_menu, refs, width, landscape_factor)
     M.release(touch_menu)
     if not M.isEnabled() then return nil end
 
     local Critter = require("modules/critter/sui_module_critter")
     local stats = (package.loaded["infra/stats/sui_stats_provider"]
         or require("infra/stats/sui_stats_provider")).getToday()
-    local cell
     local row = Critter.build(width, {
         pfx         = PFX,
+        landscape_factor = landscape_factor,
         stats       = stats or {},
         stats_stale = stats == nil,
         open_fn     = function(filepath) openBook(touch_menu, filepath) end,
         on_hold     = function() openSettings(touch_menu) end,
-        kbStops     = function(_id, stops)
-            cell = stops[1] and stops[1].widget
-        end,
     })
+    local stop = Focus.collect(row)[1]
+    local cell = stop and stop.widget
     if cell then
         table.insert(refs.buttons, {
             widget   = cell,

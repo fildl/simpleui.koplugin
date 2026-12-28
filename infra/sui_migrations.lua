@@ -837,6 +837,26 @@ function M.run()
         SUISettings:flush()
     end
     -- -------------------------------------------------------------------
+
+    -- Settings migration v16:
+    -- The books kept for the first paint after a reader return are kept per
+    -- screen, under a new key; the single shared copy is dropped.
+    if not SUISettings:isTrue("simpleui_settings_migrated_v16") then
+        SUISettings:delNoFlush("simpleui_stale_books_v1")
+        SUISettings:set("simpleui_settings_migrated_v16", true)
+    end
+    -- -------------------------------------------------------------------
+
+    -- Settings migration v17:
+    -- The collection mark starts hidden: KOReader's "Show collection mark",
+    -- which the Collection badge toggles, is turned off unless already set.
+    if not SUISettings:isTrue("simpleui_settings_migrated_v17") then
+        if G_reader_settings:readSetting("collection_show_mark") == nil then
+            G_reader_settings:saveSetting("collection_show_mark", false)
+        end
+        SUISettings:set("simpleui_settings_migrated_v17", true)
+    end
+    -- -------------------------------------------------------------------
 end
 
 return M

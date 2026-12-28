@@ -15,6 +15,10 @@ local _    = I18n.translate
 -- Minimum KOReader release, as normalized by Version:getNormalizedVersion.
 local MIN_KOREADER_VERSION = 202603000000
 
+-- Flag set by the last migration in infra/sui_migrations.lua; the migrations
+-- module is loaded while it is missing (see migrations_gate_spec.lua).
+local LAST_MIGRATION_FLAG = "simpleui_settings_migrated_v17"
+
 -- On an older KOReader the plugin loads as an inert stub that only says so:
 -- the rest of the plugin depends on APIs those releases lack. An unknown
 -- version (no git-rev) loads normally.
@@ -46,6 +50,7 @@ local UI           = require("infra/sui_core")
 local Bottombar    = require("screens/sui_bottombar")
 local Router       = require("infra/sui_router")
 local Topbar       = require("screens/sui_topbar")
+local TopbarRegistry = require("screens/sui_topbar_registry")
 local QSBar        = require("screens/sui_quicksettings_bar")
 local Patches      = require("infra/sui_patches")
 local ReaderReturn = require("infra/patches/sui_reader_return_patches")
@@ -209,7 +214,7 @@ function SimpleUIPlugin:init()
 
         -- One-time migrations: the module is loaded only while a flag is missing.
         if not G_reader_settings:isTrue("simpleui_userdata_migrated_v1")
-                or not SUISettings:isTrue("simpleui_settings_migrated_v15") then
+                or not SUISettings:isTrue(LAST_MIGRATION_FLAG) then
             require("infra/sui_migrations").run()
         end
 
@@ -1142,7 +1147,6 @@ function SimpleUIPlugin:onCloseDocument()
     -- can have a different set of modules enabled (different pfx) — computed
     -- once per screen here, then reused by every block below instead of each
     -- block re-deciding activity against a single hardcoded pfx.
-    local mod_rg   = Registry.get("reading_goals")
     local mod_cr   = Registry.get("currently")
 
     local stats_active_for     = {}
@@ -1155,7 +1159,7 @@ function SimpleUIPlugin:onCloseDocument()
     for _, id in ipairs(screen_ids) do
         local pfx = ScreenEngine.getPfx(id)
 
-        local s_active = (mod_rg and Registry.isEnabled(mod_rg, pfx))
+        local s_active = Registry.isBaseEnabled("reading_goals", pfx)
             or Registry.wantsData(pfx, "stats")
         stats_active_for[id] = s_active
         any_stats_active = any_stats_active or s_active
@@ -1447,6 +1451,12 @@ function SimpleUIPlugin:onBookMetadataChanged(_prop_updated)
     end
 end
 
+-- Records each folder the file manager shows for the Recent window. Returns
+-- nothing, so the file manager still handles the event.
+function SimpleUIPlugin:onPathChanged(path)
+    require("features/library/sui_recent_folders").record(path)
+end
+
 function SimpleUIPlugin:onFrontlightStateChanged()
     if self._simpleui_suspended then return end
     if not SUISettings:nilOrTrue("simpleui_topbar_enabled") then return end
@@ -1472,6 +1482,16 @@ function SimpleUIPlugin:onNotCharging()
     if self._simpleui_suspended then return end
     if not SUISettings:nilOrTrue("simpleui_topbar_enabled") then return end
     Topbar.scheduleRefresh(self, 0)
+end
+
+-- Refreshes the top bar on the refresh events of items registered by other
+-- plugins, then handles the event as usual: it is never consumed here.
+function SimpleUIPlugin:handleEvent(event)
+    if TopbarRegistry.isRefreshEvent(event.handler) and not self._simpleui_suspended
+            and SUISettings:nilOrTrue("simpleui_topbar_enabled") then
+        Topbar.scheduleRefresh(self, 0)
+    end
+    return WidgetContainer.handleEvent(self, event)
 end
 
 -- ---------------------------------------------------------------------------

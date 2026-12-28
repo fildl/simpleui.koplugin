@@ -20,6 +20,14 @@ msgid_plural "%d BOOKS"
 msgstr[0] "%d LIVRO"
 msgstr[1] "%d LIVROS"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:466
+msgid "%1 · %2 so far"
+msgstr "%1 · %2 até agora"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:510
+msgid "%1/%2 days"
+msgstr "%1/%2 dias"
+
 #: modules/cover_stack/sui_cover_stack_sources.lua:225
 msgid "(missing)"
 msgstr "(em falta)"
@@ -45,8 +53,24 @@ msgstr "Autor A–Z"
 msgid "Badges"
 msgstr "Emblemas"
 
+#: screens/sui_menu.lua:1032
+msgid "Battery Icon"
+msgstr "Ícone da Bateria"
+
+#: screens/sui_menu.lua:1043
+msgid "Battery Percentage"
+msgstr "Percentagem da Bateria"
+
 msgid "Book Covers"
 msgstr "Capas dos Livros"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:455
+msgid "Books by year end (projection)"
+msgstr "Livros até ao fim do ano (projeção)"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:452
+msgid "Books finished this year"
+msgstr "Livros terminados este ano"
 
 msgid "Books with Description"
 msgstr "Livros com Descrição"
@@ -59,6 +83,10 @@ msgstr "Navegação"
 
 msgid "Browsing, covers and folders"
 msgstr "Navegação, capas e pastas"
+
+#: screens/sui_menu.lua:1035
+msgid "Charge bar"
+msgstr "Barra de carga"
 
 #: modules/cover_stack/sui_cover_stack_sources.lua:452
 #: modules/cover_stack/sui_cover_stack_sources.lua:483
@@ -84,6 +112,10 @@ msgstr "Ordem da coleção"
 
 msgid "Colors, fonts and icons"
 msgstr "Cores, tipos de letra e ícones"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:505
+msgid "Consistency"
+msgstr "Consistência"
 
 msgid "Could not copy the image to this folder."
 msgstr "Não foi possível copiar a imagem para esta pasta."
@@ -141,6 +173,14 @@ msgstr "Pastas e Ficheiros Misturados"
 msgid "Group by Series"
 msgstr "Agrupar por Série"
 
+#: modules/sui_module_quote.lua:1524
+msgid "Highlight styles"
+msgstr "Estilos de destaque"
+
+#: modules/sui_module_quote.lua:1475
+msgid "Invert"
+msgstr "Inverter"
+
 msgid "Items per Page"
 msgstr "Itens por Página"
 
@@ -157,6 +197,14 @@ msgstr "Pesquisa na biblioteca"
 
 msgid "List Progress Bar Style"
 msgstr "Estilo da Barra de Progresso na Lista"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:474
+msgid "Longest reading streak"
+msgstr "Maior sequência de leitura"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:475
+msgid "Longest streak"
+msgstr "Maior sequência"
 
 msgid ""
 "Look of the progress bars on the Home Screen. Library list progress bars set "
@@ -178,10 +226,18 @@ msgstr "Mais livros"
 msgid "My Books"
 msgstr "Os meus livros"
 
+#: modules/sui_module_quote.lua:1034
+msgid "No highlights match the selected styles."
+msgstr "Nenhum destaque corresponde aos estilos selecionados."
+
 #: modules/cover_stack/sui_module_cover_stack.lua:145
 #: modules/cover_stack/sui_module_cover_stack.lua:188
 msgid "Not configured"
 msgstr "Não configurado"
+
+#: screens/sui_menu.lua:1036
+msgid "Number inside"
+msgstr "Número dentro"
 
 msgid "On Hold (List View)"
 msgstr "Em Pausa (Vista de Lista)"
@@ -228,6 +284,10 @@ msgstr "Barra de Progresso no Mosaico"
 msgid "Progress and Details"
 msgstr "Progresso e Detalhes"
 
+#: screens/sui_menu.lua:4380
+msgid "Progress bars get fully rounded ends, flat or framed."
+msgstr "As barras de progresso ficam com as pontas totalmente arredondadas, simples ou com moldura."
+
 msgid "Progress in List"
 msgstr "Progresso na Lista"
 
@@ -267,6 +327,10 @@ msgid_plural "READ %d YEARS AGO"
 msgstr[0] "LIDO HÁ %d ANO"
 msgstr[1] "LIDO HÁ %d ANOS"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:455
+msgid "Projection"
+msgstr "Projeção"
+
 #: modules/cover_stack/sui_cover_stack_sources.lua:498
 msgid "READ JUST NOW"
 msgstr "LIDO AGORA MESMO"
@@ -274,6 +338,10 @@ msgstr "LIDO AGORA MESMO"
 #: modules/cover_stack/sui_cover_stack_sources.lua:547
 msgid "Random collection"
 msgstr "Coleção aleatória"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:505
+msgid "Reading consistency, 14 days"
+msgstr "Consistência de leitura, 14 dias"
 
 #: modules/cover_stack/sui_cover_stack_sources.lua:290
 msgid "Recently added"
@@ -287,6 +355,18 @@ msgstr "Remover a imagem da capa desta pasta?"
 
 msgid "Reverse Sorting"
 msgstr "Inverter Ordenação"
+
+#: screens/sui_menu.lua:4379
+msgid "Rounded"
+msgstr "Arredondado"
+
+#: screens/sui_menu.lua:2292
+msgid ""
+"Scrim over the wallpaper on the Home Screen and Custom Screens. 0% shows "
+"the wallpaper, 100% hides it."
+msgstr ""
+"Véu sobre o wallpaper no Ecrã Inicial e nos Ecrãs Personalizados. 0% mostra "
+"o wallpaper, 100% esconde-o."
 
 msgid "Search all subfolders"
 msgstr "Pesquisar em todas as subpastas"
@@ -322,13 +402,37 @@ msgstr "Pilha %1"
 msgid "Stacks per row"
 msgstr "Pilhas por linha"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:465
+msgid "Steady pace"
+msgstr "Ritmo estável"
+
+#: modules/sui_module_quote.lua:1474
+msgid "Strikethrough"
+msgstr "Texto tachado"
+
 #: modules/cover_stack/sui_cover_stack_menu.lua:146
 msgid "Subtitle"
 msgstr "Subtítulo"
 
+#: screens/sui_menu.lua:1034
+msgid "Symbol"
+msgstr "Símbolo"
+
 #: modules/cover_stack/sui_cover_stack_sources.lua:291
 msgid "Title A–Z"
 msgstr "Título A–Z"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:465
+msgid "Trending down"
+msgstr "A descer"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:464
+msgid "Trending up"
+msgstr "A subir"
+
+#: modules/sui_module_quote.lua:1473
+msgid "Underline"
+msgstr "Sublinhar"
 
 msgid "Uniform Aspect Ratio (2:3)"
 msgstr "Proporção Uniforme (2:3)"
@@ -985,6 +1089,10 @@ msgstr "Um ano inteiro de páginas por ler à espera."
 msgid "AM"
 msgstr "AM"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:1236
+msgid "Abandoned"
+msgstr "Abandonado"
+
 #: screens/sui_menu.lua:4514 screens/sui_settings_window.lua:209
 #: screens/sui_settings_window.lua:934
 msgid "About"
@@ -1609,14 +1717,6 @@ msgstr "Barras"
 msgid "Battery"
 msgstr "Bateria"
 
-#: screens/sui_menu.lua:1032
-msgid "Battery Icon"
-msgstr "Ícone da Bateria"
-
-#: screens/sui_menu.lua:1043
-msgid "Battery Percentage"
-msgstr "Percentagem da Bateria"
-
 #: modules/critter/reaction_lines.lua:184
 msgid "Battery low! Quick, adventure's calling!"
 msgstr "Bateria fraca! Depressa, a aventura chama!"
@@ -2059,10 +2159,6 @@ msgstr "Altera o tamanho dos menus ou dos tipos de letra"
 #: modules/critter/dialog.lua:331
 msgid "Chaos. I respect it."
 msgstr "Caos. Respeito."
-
-#: screens/sui_menu.lua:1035
-msgid "Charge bar"
-msgstr "Barra de carga"
 
 #: modules/critter/voice_lines.lua:86
 msgid "Charger. Now. Please."
@@ -3530,6 +3626,15 @@ msgstr "Pastas"
 msgid "Folders mixed"
 msgstr "Pastas misturadas"
 
+#: screens/sui_menu.lua:3350
+msgid "Folders in Recent Window"
+msgstr "Pastas na Janela Recentes"
+
+#: screens/sui_menu.lua:3351
+msgid ""
+"Adds the folders opened most recently to the Recent window, below the books."
+msgstr "Acrescenta as pastas abertas mais recentemente à janela Recentes, abaixo dos livros."
+
 #: engines/sui_book_grid.lua:1985 modules/module_coverdeck.lua:1684
 #: modules/module_currently.lua:1407
 msgid "Follow Style"
@@ -4750,6 +4855,10 @@ msgstr "Na cama."
 msgid "In big letters."
 msgstr "Em letras grandes."
 
+#: modules/reading_stats/sui_module_reading_stats.lua:1233
+msgid "In progress"
+msgstr "A ler"
+
 #: features/library/cover_editor/sui_cover_search.lua:300
 msgid "Include Apple Books"
 msgstr "Incluir Apple Books"
@@ -5233,6 +5342,10 @@ msgstr "Botões da Biblioteca"
 #: features/sui_presets.lua:217
 msgid "Library View"
 msgstr "Vista de Biblioteca"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:615
+msgid "Library by status"
+msgstr "Biblioteca por estado"
 
 #: screens/sui_menu.lua:2814
 msgid ""
@@ -6368,6 +6481,10 @@ msgstr "Nem um livro por abrir. Gabarolas."
 msgid "Not set"
 msgstr "Não definida"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:1234
+msgid "Not started"
+msgstr "Por ler"
+
 #: modules/critter/game_lines.lua:45
 msgid "Not this time."
 msgstr "Desta vez não."
@@ -6419,10 +6536,6 @@ msgstr "Agora só resta o livro."
 #: modules/critter/dialog.lua:575
 msgid "Nowhere exciting yet."
 msgstr "A lado nenhum, para já."
-
-#: screens/sui_menu.lua:1036
-msgid "Number inside"
-msgstr "Número no interior"
 
 #: engines/sui_book_grid.lua:1895 engines/sui_book_grid.lua:1896
 msgid "Number of Books"
@@ -7329,6 +7442,10 @@ msgstr "Lê um pouco hoje para começares uma nova."
 #: modules/critter/phrases.lua:154
 msgid "Read again tomorrow to keep it going."
 msgstr "Volta a ler amanhã para manteres a sequência."
+
+#: modules/reading_stats/sui_module_reading_stats.lua:616
+msgid "Read and to-read piles"
+msgstr "Pilhas de lidos e por ler"
 
 #: modules/critter/challenge.lua:200
 msgid "Read before %d:00?"
@@ -8892,10 +9009,6 @@ msgstr "Barra de Deslize"
 #: screens/sui_menu.lua:991
 msgid "Swipe Indicator"
 msgstr "Indicador de Deslize"
-
-#: screens/sui_menu.lua:1034
-msgid "Symbol"
-msgstr "Símbolo"
 
 #: features/sui_quickactions.lua:1832 features/sui_quickactions.lua:1835
 #: features/sui_quickactions.lua:2519 features/sui_quickactions.lua:2607
@@ -10610,9 +10723,21 @@ msgstr "agosto"
 msgid "average session (90 days)"
 msgstr "sessão média (90 dias)"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:456
+msgid "books by year end"
+msgstr "livros até ao fim do ano"
+
 #: modules/reading_stats/module_reading_stats.lua:448
 msgid "books finished"
 msgstr "livros concluídos"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:454
+msgid "books finished this year"
+msgstr "livros concluídos este ano"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:506
+msgid "consistency (14 days)"
+msgstr "consistência (14 dias)"
 
 #: modules/reading_stats/module_reading_stats.lua:441
 msgid "daily avg (7 days)"
@@ -10696,6 +10821,10 @@ msgstr "junho"
 msgid "last 12 weeks"
 msgstr "últimas 12 semanas"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:506
+msgid "last 14 days"
+msgstr "últimos 14 dias"
+
 #: modules/reading_stats/module_reading_stats.lua:441
 #: modules/reading_stats/module_reading_stats.lua:442
 msgid "last 7 days"
@@ -10715,6 +10844,10 @@ msgstr "mais recente"
 #: modules/reading_stats/module_reading_stats.lua:455
 msgid "longest session (90 days)"
 msgstr "sessão mais longa (90 dias)"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:475
+msgid "longest streak (days)"
+msgstr "maior sequência (dias)"
 
 #: screens/sui_stats_windows.lua:314 screens/sui_stats_windows.lua:1316
 msgid "mar"
@@ -10828,6 +10961,12 @@ msgstr "páginas/hora (90 dias)"
 msgid "peak reading hour"
 msgstr "hora de leitura preferida"
 
+#: modules/reading_stats/sui_module_reading_stats.lua:1344
+msgid "read"
+msgid_plural "read"
+msgstr[0] "lido"
+msgstr[1] "lidos"
+
 #: modules/reading_stats/module_reading_stats.lua:466
 msgid "reading sessions (90 days)"
 msgstr "sessões de leitura (90 dias)"
@@ -10843,6 +10982,10 @@ msgstr "set"
 #: screens/sui_stats_windows.lua:1321
 msgid "september"
 msgstr "setembro"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:1345
+msgid "to read"
+msgstr "por ler"
 
 #: modules/reading_stats/module_reading_stats.lua:446
 msgid "today"
@@ -11398,6 +11541,24 @@ msgid_plural "The maximum of %d tabs has been reached. Remove one first."
 msgstr[0] "Foi atingido o máximo de %d separador. Remova um primeiro."
 msgstr[1] "Foi atingido o máximo de %d separadores. Remova um primeiro."
 
+#: modules/reading_stats/sui_module_reading_stats.lua:461
+msgid "book"
+msgid_plural "books"
+msgstr[0] "livro"
+msgstr[1] "livros"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:618
+msgid "book to read"
+msgid_plural "books to read"
+msgstr[0] "livro por ler"
+msgstr[1] "livros por ler"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:480
+msgid "current: %1 day"
+msgid_plural "current: %1 days"
+msgstr[0] "atual: %1 dia"
+msgstr[1] "atual: %1 dias"
+
 #: modules/reading_stats/module_reading_stats.lua:454
 #: modules/reading_stats/module_reading_stats.lua:481
 msgid "day"
@@ -11446,3 +11607,244 @@ msgstr "{weekday}, {day} de {month}"
 #: modules/module_clock.lua:40
 msgid "{weekday}, {day} {month} {year}"
 msgstr "{weekday}, {day} de {month} de {year}"
+
+#: infra/sui_goals.lua:88
+msgid " days"
+msgstr " dias"
+
+#: infra/sui_goals.lua:79
+msgid " pages"
+msgstr " páginas"
+
+#: infra/sui_goals.lua:80
+#: infra/sui_goals.lua:81
+msgid "Daily Pages Goal"
+msgstr "Meta Diária de Páginas"
+
+#: infra/sui_goals.lua:91
+msgid "Days with reading per week:"
+msgstr "Dias com leitura por semana:"
+
+#: infra/sui_goals.lua:82
+msgid "Pages per day:"
+msgstr "Páginas por dia:"
+
+#: infra/sui_goals.lua:89
+#: infra/sui_goals.lua:90
+msgid "Weekly Days Goal"
+msgstr "Meta Semanal de Dias"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:609
+msgid "%1 of %2 books"
+msgstr "%1 de %2 livros"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:557
+#: modules/reading_stats/sui_module_reading_stats.lua:565
+msgid "%1 to go"
+msgstr "faltam %1"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:583
+msgid "A year ago"
+msgstr "Há um ano"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:537
+msgid "Annual goal"
+msgstr "Meta anual"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:537
+msgid "Annual goal and pace"
+msgstr "Meta anual e ritmo"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:611
+msgid "Authors in library"
+msgstr "Autores na biblioteca"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:597
+msgid "Books in library"
+msgstr "Livros na biblioteca"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:559
+msgid "Daily goal"
+msgstr "Meta diária"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:567
+msgid "Daily pages goal"
+msgstr "Meta diária de páginas"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:559
+msgid "Daily reading time goal"
+msgstr "Meta diária de tempo de leitura"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:551
+msgid "Monthly goal"
+msgstr "Meta mensal"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:551
+msgid "Monthly reading time goal"
+msgstr "Meta mensal de tempo de leitura"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:547
+msgid "On pace"
+msgstr "No ritmo"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:567
+msgid "Pages goal"
+msgstr "Meta de páginas"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:575
+msgid "Reading days per week goal"
+msgstr "Meta de dias de leitura por semana"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:622
+msgid "Series in library"
+msgstr "Séries na biblioteca"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:575
+msgid "Weekly goal"
+msgstr "Meta semanal"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:617
+#: modules/reading_stats/sui_module_reading_stats.lua:620
+msgid "authors"
+msgstr "autores"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:600
+msgid "books in library"
+msgstr "livros na biblioteca"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:588
+#: modules/reading_stats/sui_module_reading_stats.lua:594
+msgid "nothing read a year ago"
+msgstr "nada lido há um ano"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:553
+#: modules/reading_stats/sui_module_reading_stats.lua:561
+#: modules/reading_stats/sui_module_reading_stats.lua:569
+#: modules/reading_stats/sui_module_reading_stats.lua:577
+msgid "of %1"
+msgstr "de %1"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:607
+msgid "of the library finished"
+msgstr "da biblioteca concluída"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:545
+msgid "%1 book ahead of pace"
+msgid_plural "%1 books ahead of pace"
+msgstr[0] "%1 livro à frente do ritmo"
+msgstr[1] "%1 livros à frente do ritmo"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:549
+msgid "%1 book behind pace"
+msgid_plural "%1 books behind pace"
+msgstr[0] "%1 livro atrás do ritmo"
+msgstr[1] "%1 livros atrás do ritmo"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:581
+msgid "%1 day to go"
+msgid_plural "%1 days to go"
+msgstr[0] "falta %1 dia"
+msgstr[1] "faltam %1 dias"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:573
+msgid "%1 page to go"
+msgid_plural "%1 pages to go"
+msgstr[0] "falta %1 página"
+msgstr[1] "faltam %1 páginas"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:589
+#: modules/reading_stats/sui_module_reading_stats.lua:595
+msgid "%1 over %2 day"
+msgid_plural "%1 over %2 days"
+msgstr[0] "%1 em %2 dia"
+msgstr[1] "%1 em %2 dias"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:615
+msgid "author"
+msgid_plural "authors"
+msgstr[0] "autor"
+msgstr[1] "autores"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:626
+#: modules/reading_stats/sui_module_reading_stats.lua:630
+#: modules/reading_stats/sui_module_reading_stats.lua:635
+msgid "series"
+msgid_plural "series"
+msgstr[0] "série"
+msgstr[1] "séries"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:602
+msgid "%1 finished · %2 in progress"
+msgstr "%1 concluídos · %2 a ler"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:609
+msgid "%1 of %2"
+msgstr "%1 de %2"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:543
+#: modules/reading_stats/sui_module_reading_stats.lua:557
+#: modules/reading_stats/sui_module_reading_stats.lua:565
+#: modules/reading_stats/sui_module_reading_stats.lua:573
+#: modules/reading_stats/sui_module_reading_stats.lua:581
+msgid "Goal met"
+msgstr "Meta cumprida"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:604
+msgid "Share of the library finished"
+msgstr "Percentagem da biblioteca concluída"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:542
+#: modules/reading_stats/sui_module_reading_stats.lua:556
+#: modules/reading_stats/sui_module_reading_stats.lua:564
+#: modules/reading_stats/sui_module_reading_stats.lua:572
+#: modules/reading_stats/sui_module_reading_stats.lua:580
+msgid "Tap to set a goal"
+msgstr "Toca para definir uma meta"
+
+#: modules/reading_stats/sui_module_reading_stats.lua:583
+msgid "What you read a year ago"
+msgstr "O que leste há um ano"
+
+#: modules/sui_module_reading_goals.lua:1378
+msgid "  Set Goal  (%d day/week)"
+msgid_plural "  Set Goal  (%d days/week)"
+msgstr[0] "  Definir Meta  (%d dia/semana)"
+msgstr[1] "  Definir Meta  (%d dias/semana)"
+
+#: modules/sui_module_reading_goals.lua:1373
+msgid "  Set Goal  (%d page/day)"
+msgid_plural "  Set Goal  (%d pages/day)"
+msgstr[0] "  Definir Meta  (%d página/dia)"
+msgstr[1] "  Definir Meta  (%d páginas/dia)"
+
+#: modules/sui_module_reading_goals.lua:1312
+msgid "%d day/week"
+msgid_plural "%d days/week"
+msgstr[0] "%d dia/semana"
+msgstr[1] "%d dias/semana"
+
+#: modules/sui_module_reading_goals.lua:1310
+msgid "%d page/day"
+msgid_plural "%d pages/day"
+msgstr[0] "%d página/dia"
+msgstr[1] "%d páginas/dia"
+
+#: modules/sui_module_reading_goals.lua:895
+msgid "%d/%d day"
+msgid_plural "%d/%d days"
+msgstr[0] "%d/%d dia"
+msgstr[1] "%d/%d dias"
+
+#: modules/sui_module_reading_goals.lua:887
+msgid "%d/%d page"
+msgid_plural "%d/%d pages"
+msgstr[0] "%d/%d página"
+msgstr[1] "%d/%d páginas"
+
+#: modules/sui_module_reading_goals.lua:1426
+msgid "Show pace"
+msgstr "Mostrar ritmo"
+
+#: modules/sui_module_reading_goals.lua:1427
+msgid "Marks on each bar or ring where you should be by now, and tells in the detail how you stand against it."
+msgstr "Marca em cada barra ou anel onde devias estar neste momento e indica no detalhe como estás em relação a isso."

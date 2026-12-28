@@ -172,9 +172,8 @@ M.CLR_TEXT_SUB  = SUIStyle.COLOR.text_primary
 --
 -- The home screen renders as a two-column spread in landscape (like an open
 -- book), so portrait-sized content must shrink to fit one spread column.
--- Any other SimpleUI surface that wants the same "shrink to fit" behaviour
--- in landscape (e.g. SUIWindow) reuses this exact factor rather than
--- deriving its own, so the reduction always matches the home screen's.
+-- SUIWindow is not limited to one column and sizes itself: see _windowFactor
+-- in engines/sui_window.lua.
 --
 -- getSpreadColWidth()/getPortraitInnerW() are also called directly by
 -- ScreenWidget:_updatePage() with its own inner_w, so both this file and
@@ -228,13 +227,9 @@ function M.getLandscapeFactor()
     return M.getSpreadColWidth() / portrait_inner_w
 end
 
---- Shared landscape-aware size multiplier for SUIWindow content built outside
---- sui_window.lua itself (e.g. the statistics windows). Mirrors the SZ() helper
---- in sui_window.lua, but reads the factor live from getLandscapeFactor()
---- instead of a value frozen at window-construction time — simpler for
---- consumers that don't track a per-window scale, and equivalent in practice
---- since orientation doesn't change mid-build. sui_window.lua keeps its own
---- frozen _sui_scale/SZ; this is for every other SUIWindow-content file.
+--- Size `n` shrunk by getLandscapeFactor(), for home screen content built
+--- without a ctx. SUIWindow content uses ctx.SZ instead: a window has its own
+--- factor (see _windowFactor in engines/sui_window.lua).
 function M.SZ(n)
     return math.floor(n * M.getLandscapeFactor())
 end
@@ -366,20 +361,30 @@ end
 -- engines/sui_screen_engine.lua). FileManager's patched setupLayout
 -- (infra/patches/sui_filemanager_patches.lua) drains this list once it has rebuilt itself at the
 -- new screen dimensions, and reopens each screen in turn.
+-- Screens close from the top of the window stack down, so reopening them in
+-- reverse closing order restores their stacking.
 -- ---------------------------------------------------------------------------
 local _pending_rotation_reopen = {}
 
 function M.setPendingRotationReopen(id, instance_cfg, on_qa_tap, on_goal_tap)
-    _pending_rotation_reopen[id] = {
+    for i = #_pending_rotation_reopen, 1, -1 do
+        if _pending_rotation_reopen[i].id == id then
+            table.remove(_pending_rotation_reopen, i)
+        end
+    end
+    _pending_rotation_reopen[#_pending_rotation_reopen + 1] = {
+        id           = id,
         instance_cfg = instance_cfg,
         on_qa_tap    = on_qa_tap,
         on_goal_tap  = on_goal_tap,
     }
 end
 
--- Returns the pending list and clears it. Called once per setupLayout.
+-- Returns the pending screens, bottom-most first, and clears the list.
+-- Called once per setupLayout.
 function M.takePendingRotationReopens()
-    local pending = _pending_rotation_reopen
+    local pending, n = {}, #_pending_rotation_reopen
+    for i = n, 1, -1 do pending[n - i + 1] = _pending_rotation_reopen[i] end
     _pending_rotation_reopen = {}
     return pending
 end
@@ -1057,53 +1062,17 @@ function M.trackDimen(widget)
     return widget
 end
 
-local FOCUS_RING_DP = 3 -- thickness of the D-pad focus frame
-
--- Overlays a frame of `color` (default: primary text) on `widget`, which is
--- w x h. For widgets rebuilt whenever the focus moves.
-function M.wrapFocusRing(widget, w, h, color)
-    local bw = Screen:scaleBySize(FOCUS_RING_DP)
-    color = color or SUIStyle.COLOR.text_primary
-    local function line(lw, lh, ox, oy)
-        return LineWidget():new{ dimen = Geom():new{ w = lw, h = lh }, background = color, overlap_offset = { ox, oy } }
-    end
-    return OverlapGroup():new{
-        dimen = Geom():new{ w = w, h = h },
-        widget,
-        line(w, bw, 0, 0),
-        line(w, bw, 0, h - bw),
-        line(bw, h, 0, 0),
-        line(bw, h, w - bw, 0),
-    }
-end
-
--- Turns the tap container `widget` into a D-pad focus stop: Focus and Unfocus
--- events (sent by a FocusManager or by the screen engine) show and hide a
--- frame drawn over it, and `on_select` becomes its onTapSelect action. The
--- frame follows the painted `dimen`, so no rebuild is needed to move focus.
+-- Kept for external modules: marks `widget` as a D-pad focus stop whose Press
+-- runs `on_select`.
 function M.makeFocusable(widget, on_select)
-    local paint = widget.paintTo
-    function widget:paintTo(bb, x, y)
-        paint(self, bb, x, y)
-        if self._kb_focused then
-            local box = self.dimen
-            bb:paintBorder(box.x, box.y, box.w, box.h, Screen:scaleBySize(FOCUS_RING_DP), SUIStyle.COLOR.text_primary)
-        end
-    end
-    function widget:onFocus()   self._kb_focused = true;  return true end
-    function widget:onUnfocus() self._kb_focused = false; return true end
-    widget.onTapSelect = on_select
-    return widget
+    return require("engines/sui_focus").stop(widget, { on_select = on_select })
 end
 
--- Registers the focus stops of a grid in the D-pad navigation of the screen,
--- one row of stops per grid row. `row_stops[r]` lists the stops of row `r`;
--- rows left unfilled are emptied so they keep their place in the navigation
--- order. Does nothing without ctx.kbStops.
-function M.setFocusRows(ctx, id, grid_rows, row_stops)
-    if not ctx.kbStops then return end
-    for r = 1, grid_rows do ctx.kbStops(id .. ":r" .. r, row_stops[r] or {}) end
-end
+-- Kept for external modules: focus rows are no longer registered.
+function M.setFocusRows() end
+
+-- Kept for external modules: ctx.kbStops is always this no-op.
+M.noopKbStops = function() end
 
 -- Sets new texts on mounted text widgets (makeColoredText results or
 -- trackDimen'd TextWidgets). `updates` is a list of { widget, text }.

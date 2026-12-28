@@ -86,6 +86,7 @@ local Recommend   = require("modules/critter/sui_recommend")
 local Challenge   = require("modules/critter/sui_challenge")
 local Goals       = require("infra/sui_goals")
 local SUISettings = require("infra/sui_store")
+local Focus       = require("engines/sui_focus")
 local UI          = require("infra/sui_core")
 local Chrome      = require("features/sui_module_chrome")
 local SUIStyle    = require("features/sui_style")
@@ -364,8 +365,12 @@ end
 -- Layout
 -- ---------------------------------------------------------------------------
 
+-- The scene fills the width of its column, so it keeps the factor of the
+-- columns on a landscape spread laid out larger: the bubble would be too narrow
+-- for its phrase.
 local function moduleScale(ctx, pfx)
-    local lf = (ctx and ctx.landscape_factor) or (UI.isLandscape() and UI.getLandscapeFactor() or 1)
+    local lf = (ctx and (ctx.column_factor or ctx.landscape_factor))
+        or (UI.isLandscape() and UI.getLandscapeFactor() or 1)
     return Config.getModuleScale("critter", pfx) * lf
 end
 
@@ -687,12 +692,7 @@ function M.build(w, ctx)
             }
             return true
         end
-        if ctx.kbStops then
-            UI.makeFocusable(cell, cell.onTapCritter)
-            ctx.kbStops(M.id, { { id = "critter", widget = cell } })
-        end
-    elseif ctx.kbStops then
-        ctx.kbStops(M.id, {})
+        Focus.stop(cell, { id = M.id, on_select = cell.onTapCritter })
     end
 
     -- Follows fresh statistics (they arrive after a deferred render): returns

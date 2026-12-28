@@ -6,10 +6,8 @@ local Device          = require("device")
 local Font            = require("ui/font")
 local RoundedFrame    = require("infra/sui_backdrop").RoundedFrame
 local Geom            = require("ui/geometry")
-local GestureRange    = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
-local InputContainer  = require("ui/widget/container/inputcontainer")
 local TextWidget      = require("ui/widget/textwidget")
 local VerticalGroup   = require("ui/widget/verticalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
@@ -437,15 +435,7 @@ function M.show(opts)
                         and day_num == yest_t.day
                     local on_tap = is_yesterday_cell and promptUseFreezeForYesterday or explainFreezeMechanic
 
-                    local tappable = InputContainer:new{
-                        dimen = cell_widget:getSize(),
-                        [1]   = cell_widget,
-                    }
-                    tappable.ges_events = {
-                        Tap = { GestureRange:new{ ges = "tap", range = function() return tappable.dimen end } },
-                    }
-                    function tappable:onTap() on_tap(); return true end
-                    cell_widget = tappable
+                    cell_widget = SUIWindow.Input.tapable(cell_widget, { on_tap = on_tap })
                 end
 
                 cur_row[#cur_row + 1] = cell_widget
@@ -554,6 +544,7 @@ function M.show(opts)
         on_back       = opts.on_back,
         title         = function() return _("Streak") end,
         height        = SUIWindow.defaultHeight(),
+        fit_height    = true,
         position      = "bottom",
         navpager_mode = Config.isNavpagerEnabled and Config.isNavpagerEnabled() or false,
         screens       = {

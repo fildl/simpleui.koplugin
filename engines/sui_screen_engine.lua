@@ -53,9 +53,11 @@ local Perf             = require("infra/sui_perf")
 local Registry         = require("modules/sui_moduleregistry")
 local SUISettings = require("infra/sui_store")
 local Event            = require("ui/event")
+local Focus            = require("engines/sui_focus")
 local Screen           = Device.screen
 local UI               = require("infra/sui_core")
 local Bottombar        = require("screens/sui_bottombar")
+local NavbarFocus      = require("screens/sui_navbar_focus")
 local SUIStyle         = require("features/sui_style")
 local SectionLabel     = require("engines/sui_section_label")
 local lfs              = require("libs/libkoreader-lfs")
@@ -393,6 +395,62 @@ local function _pageStep(total)
     return (_isLandscape() and total > 1) and 2 or 1
 end
 
+-- The text and icons of a landscape spread may grow up to this much over the
+-- size that matches the narrower columns, when the height allows it. Beyond it
+-- they get too wide for the column.
+local SPREAD_MAX_GROW = 1.25
+-- Sizes tried between the two when the largest is too tall.
+local SPREAD_FIT_TRIES = 3
+
+-- Returns the largest landscape factor between `base` and SPREAD_MAX_GROW times
+-- it (never above 1) whose spread is at most `avail_h` tall, that spread and
+-- its height. `build(factor)` returns a spread and its height; `discard(spread)`
+-- releases one not kept. `known` holds the factor and height of an earlier fit:
+-- the factor is kept while its spread has that height, and the fit worked out
+-- again once the content changed.
+local function _fitSpread(build, discard, base, avail_h, known)
+    local top = math.min(1, base * SPREAD_MAX_GROW)
+    local factor = known and known.factor or top
+    local spread, h = build(factor)
+    if known and h == known.h then return factor, spread, h end
+    if factor ~= top then
+        discard(spread)
+        factor = top
+        spread, h = build(factor)
+    end
+    if h <= avail_h or factor <= base then return factor, spread, h end
+
+    discard(spread)
+    local base_spread, base_h = build(base)
+    if base_h >= avail_h then return base, base_spread, base_h end
+    discard(base_spread)
+    -- Height grows with the factor, so interpolate between the two builds. Font
+    -- sizes are whole numbers, so the first guess can still be a little too
+    -- tall: then interpolate again, below it.
+    for _i = 1, SPREAD_FIT_TRIES do
+        local fit = base + (factor - base) * (avail_h - base_h) / (h - base_h)
+        fit = math.min(math.floor(fit * 100) / 100, factor - 0.01)
+        if fit <= base then break end
+        factor = fit
+        spread, h = build(factor)
+        if h <= avail_h then return factor, spread, h end
+        discard(spread)
+    end
+    base_spread, base_h = build(base)
+    return base, base_spread, base_h
+end
+
+-- Drops the covers queued for extraction after the first `from` entries, with
+-- their dedup marks: the build that queued them was discarded.
+local function _dropQueuedCovers(from)
+    local queue = Config._cover_extract_queue
+    for i = queue and #queue or 0, from + 1, -1 do
+        local fp = table.remove(queue, i)
+        Config._cover_extract_pending[fp] = nil
+        Config._cover_extract_specs[fp] = nil
+    end
+end
+
 -- Clamps raw page index to valid range and ensures it lands on an odd index
 -- in landscape mode (first page of a spread).
 local function _clampPage(raw, total, step)
@@ -700,10 +758,13 @@ end
 -- ScreenWidget
 -- ---------------------------------------------------------------------------
 
-local ScreenWidget = InputContainer:extend{
+-- The D-pad focus is driven by Focus.Scope; a paintTo added here must call
+-- Focus.Scope.paintTo.
+local ScreenWidget = Focus.Scope:extend{
     name                = "homescreen",
     covers_fullscreen   = true,
     disable_double_tap  = true,
+    focus_ring          = { outset = true },
     _on_qa_tap          = nil,
     _on_goal_tap        = nil,
 }
@@ -828,22 +889,14 @@ local function _menuZoneHeightRatio(menu_zone)
     return menu_zone.h
 end
 
--- Physical-key bindings for this device.
-local function _buildKeyEvents()
-    local keys = {}
-    if Device:hasDPad() then
-        keys.ScreenFocusUp    = { { "Up"    } }
-        keys.ScreenFocusDown  = { { "Down"  } }
-        keys.ScreenFocusLeft  = { { "Left"  } }
-        keys.ScreenFocusRight = { { "Right" } }
-        keys.ScreenKbPress    = { { "Press" } }
-    end
-    if Device:hasKeys() then
-        keys.ScreenOpenMenu = { { "Menu" } }
-        keys.PrevPage       = { { Device.input.group.PgBack } }
-        keys.NextPage       = { { Device.input.group.PgFwd } }
-    end
-    return keys
+-- Physical-key bindings besides the focus keys, while the device has keys.
+function ScreenWidget:focusExtraKeys()
+    if not Device:hasKeys() then return {} end
+    return {
+        ScreenOpenMenu = { { "Menu" } },
+        PrevPage       = { { Device.input.group.PgBack } },
+        NextPage       = { { Device.input.group.PgFwd } },
+    }
 end
 
 function ScreenWidget:init()
@@ -880,7 +933,6 @@ function ScreenWidget:init()
     self.dimen = Geom:new{ w = sw, h = sh }
 
     self.ges_events     = self:_buildGestureEvents()
-    self.key_events     = _buildKeyEvents()
     self._gesture_zones = _readGestureZones()
 
     -- title/left_icon are optional instance_cfg fields (see the contract
@@ -902,9 +954,6 @@ function ScreenWidget:init()
     self._vspan_pool         = {}
     self._wrapper_pool       = {}
     self._book_mod_refresh_n = {}  -- mod_id -> count of "ui" (non-flashing) refreshes since the last "flashui"; see _refreshBookModSlot
-    self._kb_rows            = {}
-    self._kb_row_by_key      = {}
-    self._kb_stop            = nil
     self._db_conn            = nil
     self._db_pass            = nil  -- token of the data pass that opened _db_conn
     self._cover_poll_timer   = nil
@@ -1215,158 +1264,6 @@ function ScreenWidget:onScreenOpenMenu()
 end
 
 -- ---------------------------------------------------------------------------
--- Physical D-pad navigation (Kindle and similar devices)
--- ---------------------------------------------------------------------------
-
--- Focus rows, top to bottom: the rows of stops that modules register through
--- ctx.kbStops (a tab strip, a row of quick actions, the cells of a grid row,
--- a page indicator, ...). Inside a row, Left/Right move between its stops and
--- Press runs the stop's action; Up/Down move to the row above or below, at the
--- same column when it has one.
-
--- Sets the row `key` to `stops`, a list of { id, widget } from left to right
--- whose widgets come from UI.makeFocusable. The row is replaced when it
--- exists (a module rebuilt on its own), else added after the others. A row
--- with no stops keeps its place and is skipped by the navigation, so a module
--- can reserve its position ahead of the rows it fills in later. The stop that
--- holds the focus is framed; when its id is gone the focus moves to the stop
--- at the same position.
-function ScreenWidget:_kbSetRow(key, stops)
-    local row = self._kb_row_by_key[key]
-    if row then
-        row.stops = stops
-    else
-        row = { key = key, stops = stops }
-        self._kb_rows[#self._kb_rows + 1] = row
-        self._kb_row_by_key[key] = row
-    end
-    local focus = self._kb_stop
-    if not (focus and focus.key == key) then return end
-    local col
-    for i, stop in ipairs(stops) do
-        if stop.id == focus.id then col = i; break end
-    end
-    col = col or math.min(focus.col, #stops)
-    if col < 1 then
-        self._kb_stop = nil
-        return
-    end
-    focus.id, focus.col = stops[col].id, col
-    stops[col].widget._kb_focused = true
-end
-
--- Returns the row and the stop that hold the stop focus; nil when none does.
-function ScreenWidget:_kbFocusedStop()
-    local focus = self._kb_stop
-    local row   = focus and self._kb_row_by_key[focus.key]
-    local stop  = row and row.stops[focus.col]
-    if not stop then
-        self._kb_stop = nil
-        return nil
-    end
-    return row, stop
-end
-
--- Lists the rows that have stops, top to bottom.
-function ScreenWidget:_kbActiveRows()
-    local rows = {}
-    for _i, row in ipairs(self._kb_rows) do
-        if #row.stops > 0 then rows[#rows + 1] = row end
-    end
-    return rows
-end
-
--- Index in `rows` of the row that holds the focus; nil when none does.
-function ScreenWidget:_kbRowIndex(rows)
-    local row = self:_kbFocusedStop()
-    for i, candidate in ipairs(rows) do
-        if candidate == row then return i end
-    end
-end
-
--- Moves the stop focus to column `col` of `row`, repainting only the two
--- stops involved.
-function ScreenWidget:_kbSetStop(row, col)
-    local _, old = self:_kbFocusedStop()
-    local new = row.stops[col]
-    if old then old.widget:handleEvent(Event:new("Unfocus")) end
-    self._kb_stop = { key = row.key, id = new.id, col = col }
-    new.widget:handleEvent(Event:new("Focus"))
-    if old then UIManager:setDirty(self, "ui", old.widget.dimen) end
-    UIManager:setDirty(self, "ui", new.widget.dimen)
-end
-
--- Moves the focus into `row`, at column `col` (clamped).
-function ScreenWidget:_kbEnterRow(row, col)
-    self:_kbSetStop(row, math.min(col or 1, #row.stops))
-    return true
-end
-
--- Drops the stop focus, repainting the stop that held it.
-function ScreenWidget:_kbClearStop()
-    local _, stop = self:_kbFocusedStop()
-    self._kb_stop = nil
-    if not stop then return end
-    stop.widget:handleEvent(Event:new("Unfocus"))
-    UIManager:setDirty(self, "ui", stop.widget.dimen)
-end
-
--- Moves keyboard focus off the screen into the navbar. `restore_stop` is the
--- stop focus re-applied when focus returns from the navbar.
-function ScreenWidget:_focusNavbar(restore_stop)
-    self:_kbClearStop()
-    require("infra/patches/sui_filemanager_patches").enterNavbarKbFocus(function()
-        local row = restore_stop and self._kb_row_by_key[restore_stop.key]
-        if row and row.stops[restore_stop.col] then self:_kbSetStop(row, restore_stop.col) end
-    end)
-    return true
-end
-
-function ScreenWidget:onScreenFocusUp()
-    local rows = self:_kbActiveRows()
-    if #rows == 0 then return end
-    local cur = self:_kbRowIndex(rows)
-    if not cur then return self:_kbEnterRow(rows[#rows], 1) end
-    if cur > 1 then self:_kbEnterRow(rows[cur - 1], self._kb_stop.col) end
-    return true
-end
-
-function ScreenWidget:onScreenFocusDown()
-    local rows = self:_kbActiveRows()
-    local cur  = self:_kbRowIndex(rows)
-    if not cur then
-        if #rows == 0 then return self:_focusNavbar() end
-        return self:_kbEnterRow(rows[1], 1)
-    end
-    if rows[cur + 1] then return self:_kbEnterRow(rows[cur + 1], self._kb_stop.col) end
-    return self:_focusNavbar(self._kb_stop)
-end
-
--- Moves the focus `step` stops along its row; stays at either end.
-function ScreenWidget:_kbMoveStop(step)
-    local row = self:_kbFocusedStop()
-    if not row then return end
-    local col = self._kb_stop.col + step
-    if row.stops[col] then self:_kbSetStop(row, col) end
-    return true
-end
-
-function ScreenWidget:onScreenFocusLeft()
-    return self:_kbMoveStop(-1)
-end
-
-function ScreenWidget:onScreenFocusRight()
-    return self:_kbMoveStop(1)
-end
-
-function ScreenWidget:onScreenKbPress()
-    local _, stop = self:_kbFocusedStop()
-    if not stop then return end
-    stop.widget:onTapSelect()
-    return true
-end
-
--- ---------------------------------------------------------------------------
 -- Page navigation
 --
 -- The navbar pager looks for onPrevPage/onNextPage/onGotoPage and the
@@ -1375,6 +1272,7 @@ end
 
 function ScreenWidget:_setPage(page)
     self._current_page = page
+    self._rotation_page = nil
     self.page          = page
     self:_refresh(true, nil, nil, true)
 end
@@ -1392,6 +1290,26 @@ function ScreenWidget:_swipePage(swipe_dir)
     local cur, total = self._current_page or 1, self._total_pages or 1
     local new_page   = _resolveSwipeNav(cur, total, swipe_dir)
     if new_page ~= cur or total == 1 then self:_setPage(new_page) end
+end
+
+-- A sideways move that finds no stop turns the page and enters it; the navbar
+-- tabs turn it only on a page with no other stop.
+function ScreenWidget:onFocusEdge(dir)
+    if dir ~= "left" and dir ~= "right" then return false end
+    local _, opts = self:focusedStop()
+    if opts and NavbarFocus.tabOf(opts.id) then
+        -- The tabs turn the page only when the page has nothing else to focus.
+        for _i, stop in ipairs(self:focusStops()) do
+            if not NavbarFocus.tabOf(stop.opts.id) then return false end
+        end
+    end
+    local forward = (dir == "right") ~= BD.mirroredUILayout()
+    local cur = self._current_page
+    self:_stepPage(forward and "next" or "prev")
+    if self._current_page == cur then return false end
+    -- The new page is not painted yet: settle on its edge stop after the paint.
+    self:focusEnterAfterPaint(forward and "first" or "last")
+    return true
 end
 
 function ScreenWidget:onPrevPage() return self:_stepPage("prev") end
@@ -1457,7 +1375,9 @@ function ScreenWidget:_initLayout()
     -- the device/screen background colour shows through when no wallpaper is
     -- active.  When a wallpaper is set we simply paint it behind the widget
     -- tree via a paintTo override — no conditional background juggling needed.
-    local _lf_bg = SUIWallpaper.styleGetBgWidget()
+    -- A wallpaper hidden on this screen is still painted while a bar reveals
+    -- it; the solid Home Screen scrim then covers the content area.
+    local _lf_bg = SUIWallpaper.isWallpaperPaintedOnHome() or SUIWallpaper.barsRevealWallpaper()
 
     local content_widget = FrameContainer:new{
         bordersize   = 0, padding = 0,
@@ -1477,8 +1397,10 @@ function ScreenWidget:_initLayout()
         local _orig_paintTo = content_widget.paintTo
         function content_widget:paintTo(bb, x, y)
             -- Always paint from y=0 so the wallpaper is anchored at the top
-            -- and covers the full screen area.
+            -- and covers the full screen area; the scrim covers the content
+            -- area only, so the bars keep the wallpaper.
             SUIWallpaper.paintBackground(bb, x)
+            SUIWallpaper.paintHomeScrim(bb, x, y, sw, content_h)
             _orig_paintTo(self, bb, x, y)
         end
     end
@@ -1492,6 +1414,7 @@ function ScreenWidget:_initLayout()
         target_raw = math.max(1, math.min(target_raw, total))
         if target_raw ~= cur_raw then
             self_ref._current_page = target_raw
+            self_ref._rotation_page = nil
             self_ref:_refresh(true)
         end
     end
@@ -1549,8 +1472,11 @@ function ScreenWidget:_prefetchBooks()
     if not SH then return nil end
     local show_c = Registry.isEnabled(Registry.get("currently"), self._pfx)
     local recent_demand = Registry.getRecentDemand(self._pfx)
-    return SH.prefetchBooks(show_c, recent_demand > 0, recent_demand,
+    local state = SH.prefetchBooks(show_c, recent_demand > 0, recent_demand,
         { exclude_current = SH.isCurrentExcluded(self._pfx) })
+    -- The first paint after a reader return starts from these books.
+    SH.rememberBooks(self._pfx, state)
+    return state
 end
 
 -- ---------------------------------------------------------------------------
@@ -1633,8 +1559,7 @@ function ScreenWidget:_buildCtx()
     end
 
     local bs          = self._cached_books_state
-    local mod_rg      = Registry.get("reading_goals")
-    local rg_active   = mod_rg and Registry.isEnabled(mod_rg, self._pfx)
+    local rg_active   = Registry.isBaseEnabled("reading_goals", self._pfx)
 
     -- Data the enabled modules ask for through M.needs (every instance of a
     -- module counts), see Registry.wantsData.
@@ -1794,7 +1719,7 @@ function ScreenWidget:_buildCtx()
         end,
         on_qa_tap              = function(aid) if self_ref._on_qa_tap then self_ref._on_qa_tap(aid) end end,
         on_goal_tap            = function() if self_ref._on_goal_tap then self_ref._on_goal_tap() end end,
-        kbStops                = Device:hasDPad() and function(key, stops) self_ref:_kbSetRow(key, stops) end or nil,
+        kbStops                = UI.noopKbStops,
         _wants_db              = wants_db,
         db_conn                = wants_db and self._db_conn or nil,
         db_conn_fatal          = false,
@@ -1815,7 +1740,7 @@ function ScreenWidget:_buildCtx()
         _show_r                = show_r,
         _has_content           = (bs.current_fp and show_c) or (#bs.recent_fps > 0 and show_r),
         cfg                    = cfg,
-        has_wallpaper          = (SUIWallpaper.styleGetBgWidget() ~= nil),
+        has_wallpaper          = SUIWallpaper.isWallpaperPaintedOnHome(),
     }
 end
 
@@ -2187,12 +2112,7 @@ end
 function ScreenWidget:_bookModHasItems(mod, col_w)
     local queued = Config._cover_extract_queue and #Config._cover_extract_queue or 0
     local widget = self:_buildModWidget(mod, col_w, self._ctx_cache)
-    local queue = Config._cover_extract_queue
-    for i = queue and #queue or 0, queued + 1, -1 do
-        local fp = table.remove(queue, i)
-        Config._cover_extract_pending[fp] = nil
-        Config._cover_extract_specs[fp] = nil
-    end
+    _dropQueuedCovers(queued)
     if not widget then return false end
     widget:free()
     return true
@@ -2241,6 +2161,23 @@ function ScreenWidget:_makeModWrapper(mod, widget, inner_w)
     return w
 end
 
+-- Clears what a build of the page's modules registers (slots, clock refs,
+-- grown heights, focus rows) before the modules are built into `body`.
+function ScreenWidget:_resetBuildState(body)
+    self._clock_body_idx    = nil
+    self._clock_min_h       = nil
+    self._grow_h            = {}
+    self._clock_live        = nil
+    self._clock_body_ref    = body
+    self._stats_mod_slots   = {}
+    self._resume_mod_slots  = {}
+    self._book_mod_slots    = {}
+    self._book_mod_empty    = {}  -- book mod id -> col_w of a module built with no items
+    self._cover_mod_slots   = {}
+    self._book_mod_label_slots = {}
+    self._clock_is_wrapped  = false
+end
+
 -- ---------------------------------------------------------------------------
 -- _updatePage — clears body and repopulates the current page slice.
 -- Called on every page turn (keep_cache=true) and on full refreshes (false).
@@ -2271,9 +2208,6 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         self._ctx_cache = ctx
     end
     self:_acquireStatsDb(ctx)
-
-    -- Landscape scale factor; refined below once the real column width is known.
-    local _landscape_factor = ctx.landscape_factor or 1
 
     local inner_w = self._layout_inner_w or UI.getInnerW()
     local body    = self._body
@@ -2438,19 +2372,7 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
     end
 
     body:clear()
-
-    self._clock_body_idx    = nil
-    self._clock_min_h       = nil
-    self._grow_h            = {}
-    self._clock_live        = nil
-    self._clock_body_ref    = body
-    self._stats_mod_slots   = {}
-    self._resume_mod_slots  = {}
-    self._book_mod_slots    = {}
-    self._book_mod_empty    = {}  -- book mod id -> col_w of a module built with no items
-    self._cover_mod_slots   = {}
-    self._book_mod_label_slots = {}
-    self._clock_is_wrapped  = false
+    self:_resetBuildState(body)
 
     -- Reset the per-filepath extraction dedup guard at the start of every
     -- render.  The guard is an intra-render dedup (prevents the same filepath
@@ -2461,9 +2383,18 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         Config._cover_extract_pending = {}
     end
 
-    -- The modules register their rows of focus stops again as they build.
-    self._kb_rows       = {}
-    self._kb_row_by_key = {}
+    -- In landscape, footer and navpager reflect spread count rather than raw pages.
+    -- The footer is set before the modules: the spread is sized to fit above it.
+    local footer_page, footer_total
+    if is_landscape and total_pages > 1 then
+        footer_total = math.ceil(total_pages / 2)
+        footer_page  = math.ceil(self._current_page / 2)
+    else
+        footer_total = total_pages
+        footer_page  = self._current_page
+    end
+
+    self:_updateFooter(footer_page, footer_total)
 
     local cur_page_mods  = pages_of_mods[self._current_page] or {}
     local first_mod      = true
@@ -2488,9 +2419,6 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         -- _register_cell once the cell's real parent is known.
         local function _emit_mod(mod, col_w)
             if mod.has_covers then page_has_covers = true end
-            -- The page chevrons of the label come before the rows of the
-            -- module, but need the page count its build sets.
-            if mod.is_book_mod and ctx.kbStops then ctx.kbStops(mod.id .. ":label", {}) end
             local widget, content, label_inside = self:_buildModWidget(mod, col_w, ctx)
             if not widget then
                 if content then
@@ -2712,9 +2640,11 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         if is_landscape then
             local col_w = UI.getSpreadColWidth(inner_w)
             local portrait_inner_w = UI.getPortraitInnerW()
-            _landscape_factor = (portrait_inner_w > 0) and (col_w / portrait_inner_w) or 1
-            ctx.landscape_factor = _landscape_factor
-            self._clock_landscape_factor = _landscape_factor
+            local base_factor = (portrait_inner_w > 0) and (col_w / portrait_inner_w) or 1
+            self._spread_grown = nil
+            -- landscape_factor may be larger (see _fitSpread); content bound by
+            -- the column width uses this one.
+            ctx.column_factor = base_factor
 
             -- Spread: left = current page, right = next page.
             -- Solo (odd total, last page): split this page's bento rows in
@@ -2738,23 +2668,59 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
                 end
             end
 
-            local left_group  = VerticalGroup:new{ align = "left" }
-            local right_group = VerticalGroup:new{ align = "left" }
-            local left_first, right_first = { true }, { true }
-            _pack_bento(left_mods,  left_group,  col_w, left_first)
-            _pack_bento(right_mods, right_group, col_w, right_first)
-
-            if #left_group > 0 or #right_group > 0 then
-                first_mod = false
-                body[#body+1] = HorizontalGroup:new{
-                    align = "center",
+            -- Covers queued before the build of the spread being tried.
+            local queued_before
+            local function _build_spread(factor)
+                ctx.landscape_factor = factor
+                self._clock_landscape_factor = factor
+                -- State an earlier build of this update may have left.
+                self:_resetBuildState(body)
+                queued_before = Config._cover_extract_queue and #Config._cover_extract_queue or 0
+                local left_group  = VerticalGroup:new{ align = "left" }
+                local right_group = VerticalGroup:new{ align = "left" }
+                _pack_bento(left_mods,  left_group,  col_w, { true })
+                _pack_bento(right_mods, right_group, col_w, { true })
+                -- Both columns start at the top, like two pages.
+                local spread = HorizontalGroup:new{
+                    align = "top",
                     left_group,
                     HorizontalSpan:new{ width = H_COL_GAP },
                     right_group,
                 }
+                return spread, spread:getSize().h
+            end
+            local function _discard_spread(spread)
+                _dropQueuedCovers(queued_before)
+                spread:free()
+            end
+
+            if #left_mods > 0 or #right_mods > 0 then
+                first_mod = false
+                local footer_bc = self._footer_bc
+                local footer_h  = footer_bc and footer_bc.dimen.h > 0 and footer_bc[1]:getSize().h or 0
+                -- A gap is kept below the spread, as above its first row.
+                local avail_h   = (self._layout_content_h or UI.getContentHeight()) - footer_h - MOD_GAP
+                -- The fit of each spread is kept for the screen, across
+                -- refreshes and rotations, so that a refresh builds the spread
+                -- once while its content keeps the same height.
+                local fits = _sget(self._id, "_spread_fits")
+                if not fits then
+                    fits = {}
+                    _sset(self._id, "_spread_fits", fits)
+                end
+                local sig = inner_w .. ":" .. avail_h .. ":" .. layout_fingerprint
+                local known = fits[self._current_page]
+                if known and known.sig ~= sig then known = nil end
+                local factor, spread, spread_h =
+                    _fitSpread(_build_spread, _discard_spread, base_factor, avail_h, known)
+                fits[self._current_page] = { sig = sig, factor = factor, h = spread_h }
+                body[#body+1] = spread
+                self._spread_grown = factor > base_factor or nil
             end
         else
             self._clock_landscape_factor = nil
+            self._spread_grown = nil
+            ctx.column_factor = nil
             local first_state = { true }
             _pack_bento(cur_page_mods, body, inner_w, first_state)
             first_mod = first_state[1]
@@ -2776,20 +2742,9 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
     -- Dithering hint for e-ink: UIManager checks widget.dithered on setDirty
     -- to trigger a full pixel refresh cycle (avoids ghosting on cover bitmaps
     -- and wallpaper images).
-    self.dithered = (page_has_covers or ctx.has_wallpaper) or nil
+    self.dithered = (page_has_covers or ctx.has_wallpaper or SUIWallpaper.barsRevealWallpaper()) or nil
     self._page_has_covers = page_has_covers
 
-    -- In landscape, footer and navpager reflect spread count rather than raw pages.
-    local footer_page, footer_total
-    if is_landscape and total_pages > 1 then
-        footer_total = math.ceil(total_pages / 2)
-        footer_page  = math.ceil(self._current_page / 2)
-    else
-        footer_total = total_pages
-        footer_page  = self._current_page
-    end
-
-    self:_updateFooter(footer_page, footer_total)
     _updateNavpager(self, footer_page, footer_total)
 
     -- Reschedule the clock tick when the clock module is on the current page,
@@ -3025,11 +2980,15 @@ function ScreenWidget:_scheduleDataRefresh(stats_only)
             if self._ctx_cache._needs_status and SP.getStatusCounts then
                 self._ctx_cache.status_counts = SP.getStatusCounts()
             end
+            if self._ctx_cache._needs_library then
+                self._ctx_cache.library_counts = require("features/library/sui_library_counts").get()
+            end
             Perf.mark("data refresh: status counts done")
         end },
         -- Session records and year data.
         { need = function()
             return self._ctx_cache._needs_records or self._ctx_cache._needs_year
+                or self._ctx_cache._needs_year_ago
         end, run = function()
             local SP = _getStatsProvider()
             if not SP then return end
@@ -3041,6 +3000,9 @@ function ScreenWidget:_scheduleDataRefresh(stats_only)
                 self._ctx_cache.year_data = SP.getYearData(self._db_conn)
             end
             Perf.mark("data refresh: year data done")
+            if self._ctx_cache._needs_year_ago and SP.getYearAgo then
+                self._ctx_cache.year_ago = SP.getYearAgo(self._db_conn)
+            end
         end },
         -- Chart data and per-book stats.
         { run = function()
@@ -3113,6 +3075,11 @@ function ScreenWidget:_scheduleDataRefresh(stats_only)
             end
 
             Perf.mark("data refresh: book modules done")
+            -- A queued relayout paints every module from the ctx just read.
+            if self._relayout_queued then
+                Perf.finish("screen data refresh done")
+                return
+            end
             -- Stats modules
             -- Each slot uses setDirty targeted at its own dimen,
             -- avoiding a global repaint of the entire screen.
@@ -3223,6 +3190,21 @@ function ScreenWidget:_setCoverdeckIdx(mod_id, idx)
     end
 end
 
+-- The page layout keeps the height of every module it placed, so a module
+-- whose height changes cannot be swapped in place: lays the page out again,
+-- once, after the current event (which also fits a spread anew).
+function ScreenWidget:_queueRelayout()
+    if self._relayout_queued then return end
+    self._relayout_queued = true
+    UIManager:nextTick(function()
+        self._relayout_queued = nil
+        if _sget(self._id, "_instance") == self and self._body
+                and not (self._parked or self._suspended) then
+            self:_refresh(true)
+        end
+    end)
+end
+
 -- ---------------------------------------------------------------------------
 -- _refreshBookModSlot — surgical, single-module repaint for is_book_mod
 -- modules (currently, coverdeck, recent) that need an immediate rebuild
@@ -3234,9 +3216,12 @@ end
 -- refreshes on the next e-ink update — no other module repaints, no
 -- full-screen flash.
 --
--- Returns true if the slot was found and repainted, false otherwise (caller
--- should fall back to _refreshImmediate as a safety net — e.g. if the slot
--- doesn't exist yet, build() returned nil, or anything is missing).
+-- A module that no longer builds, or whose height changes, is not swapped:
+-- the page is laid out again instead (_queueRelayout).
+--
+-- Returns true if the slot was found and repainted or a relayout queued,
+-- false otherwise (caller should fall back to _refreshImmediate as a safety
+-- net — e.g. if the slot doesn't exist yet, or anything is missing).
 -- ---------------------------------------------------------------------------
 -- _bookModRefreshType(mod_id) — "ui" | "flashui"
 --
@@ -3307,10 +3292,8 @@ function ScreenWidget:_labelFor(mod, col_w, ctx, inside)
     self._turn_page_fn = self._turn_page_fn or function(mod_id, delta)
         return self:_turnBookModPage(mod_id, delta)
     end
-    local label, stops = SectionLabel.get(self._label_cache, mod.id, desc, col_w,
-        ctx.landscape_factor, self._turn_page_fn, ctx.kbStops ~= nil, inside)
-    if mod.is_book_mod and ctx.kbStops then ctx.kbStops(mod.id .. ":label", stops) end
-    return label
+    return SectionLabel.get(self._label_cache, mod.id, desc, col_w,
+        ctx.landscape_factor, self._turn_page_fn, inside)
 end
 
 -- Surgical repaint of a paginated book module's section title: the "x/y"
@@ -3327,7 +3310,13 @@ function ScreenWidget:_syncBookModLabel(mod_id)
     local ctx  = self._ctx_cache
     if not (slot and slot.parent and ctx) then return end
     local new_label = self:_labelFor(slot.mod, slot.col_w, ctx, slot.inside)
-    if not new_label or new_label == slot.parent[slot.index] then return end
+    local old_label = slot.parent[slot.index]
+    if not new_label or new_label == old_label then return end
+    -- A label whose height changes (e.g. gaining the page chevrons) is laid
+    -- out with the page.
+    if old_label and new_label:getSize().h ~= old_label:getSize().h then
+        return self:_queueRelayout()
+    end
     slot.parent[slot.index] = new_label
     if new_label.dimen then
         self:_repaintIfShown(function() return "ui", new_label.dimen, true end)
@@ -3341,8 +3330,13 @@ function ScreenWidget:_refreshBookModSlot(mod_id)
     local slot = self._book_mod_slots[mod_id]
     if not slot or not slot.mod or type(slot.mod.build) ~= "function" then return false end
 
+    local old_h = slot.widget and slot.widget:getSize().h or 0
     local new_widget, new_content = self:_buildModWidget(slot.mod, slot.col_w, self._ctx_cache, slot.min_h)
-    if not new_widget then return false end
+    -- A module that no longer builds, or changes height, is laid out with the page.
+    if not new_widget or new_widget:getSize().h ~= old_h then
+        self:_queueRelayout()
+        return true
+    end
 
     if slot.has_menu then
         if not (self._wrapper_pool and self._wrapper_pool[mod_id]) then return false end
@@ -3592,8 +3586,8 @@ function ScreenWidget:onShow()
             -- book) and SP.get() (DB queries) synchronously, blocking the
             -- first paint. Mirrors the pattern already used for
             -- reading_stats (_defer_stats -> SP.getStale()): SH.getStaleBooks()
-            -- returns an instant reference to the last successful
-            -- SH.prefetchBooks() result, persisted across process restarts
+            -- returns an instant reference to the last books a screen
+            -- remembered (SH.rememberBooks), persisted across process restarts
             -- too (see sui_module_books_shared.lua), with no ReadHistory walk
             -- and no sidecar lookups. is_book_mod modules (currently,
             -- coverdeck, recent) render with the exact same data they last
@@ -3611,7 +3605,7 @@ function ScreenWidget:onShow()
             -- (book finished, new book opened since the cache was built,
             -- etc.).
             local SH = _getBookShared()
-            local stale = SH and SH.getStaleBooks and SH.getStaleBooks()
+            local stale = SH and SH.getStaleBooks and SH.getStaleBooks(self._pfx)
             if stale then
                 -- Defensive: unlike prefetchBooks()'s live ReadHistory walk, this
                 -- persisted cross-process snapshot deliberately skips
@@ -3844,6 +3838,7 @@ function ScreenWidget:_resumeFromPark(page)
     if turn then
         self._current_page = page
         self.page          = page
+        self._rotation_page = nil
     end
     if not self._ctx_cache then
         self:_updatePage(false)
@@ -4041,11 +4036,6 @@ function ScreenWidget:onSetRotationMode(mode)
         return
     end
 
-    -- Free the wallpaper cache now — it was drawn for the old orientation
-    -- and this screen is about to close and reopen at the new one.
-    SUIWallpaper.freeCache()
-    UI.invalidateDimCache()
-
     -- Cross-family flip (dimensions actually swap).
     --
     -- We never call Screen:setRotationMode() ourselves here. This widget
@@ -4055,16 +4045,39 @@ function ScreenWidget:onSetRotationMode(mode)
     -- reaches it further down the stack, and skip its own setupLayout --
     -- the only place that actually rebuilds the FileChooser/content at the
     -- new dimensions. So instead we close this screen, register it for
-    -- reopening, and let the event carry on down to FileManager, whose
-    -- patched setupLayout (infra/patches/sui_filemanager_patches.lua) does the real relayout
-    -- and then reopens us once it's done.
+    -- reopening, and hand the rotation to FileManager, whose patched
+    -- setupLayout (infra/patches/sui_filemanager_patches.lua) does the real
+    -- relayout and then reopens us once it's done.
     --
-    -- _navbar_closing_intentionally makes onCloseWidget() treat this like a
-    -- tab-switch close rather than a real dismissal, so _cached_books_state
-    -- / _current_page carry over to the reopened screen. _cfg_cache is the
-    -- one exception -- cleared first -- since it caches orientation-
-    -- dependent scale values that must be recomputed for the new dimensions.
+    -- A G-sensor rotation is sent to the topmost window only, so FileManager
+    -- is called directly, as KOReader's Menu does. A broadcast reaching it
+    -- afterwards finds the mode already applied and does nothing.
+    self:_closeForRotationReopen()
+    local FM = package.loaded["apps/filemanager/filemanager"]
+    local fm = FM and FM.instance
+    if fm then fm:onSetRotationMode(mode) end
+    return true
+end
+
+-- Closes this screen and registers it for reopening by FileManager's patched
+-- setupLayout (infra/patches/sui_filemanager_patches.lua) at the new
+-- orientation. _navbar_closing_intentionally makes onCloseWidget() treat this
+-- like a tab-switch close, so _cached_books_state / _current_page carry over
+-- to the reopened screen. _cfg_cache, the wallpaper cache and the dimension
+-- cache are dropped first: they were built for the old orientation.
+function ScreenWidget:_closeForRotationReopen()
+    SUIWallpaper.freeCache()
+    UI.invalidateDimCache()
     self._cfg_cache = nil
+    -- The page shown after the rotation. A landscape spread starts on the page
+    -- before an even one, so the page the last rotation opened on is kept
+    -- while its spread is shown and no page was turned since.
+    local page = self._current_page
+    if page and self._rotation_page and page == self._rotation_page - 1 then
+        page = self._rotation_page
+    end
+    self._current_page = page
+    _sset(self._id, "_rotation_page", page)
     UI.setPendingRotationReopen(self._id, self.instance, self._on_qa_tap, self._on_goal_tap)
 
     self._navbar_closing_intentionally = true
@@ -4072,7 +4085,7 @@ function ScreenWidget:onSetRotationMode(mode)
     self._navbar_closing_intentionally = nil
 
     logger.dbg("simpleui[rotation]: screen", tostring(self._id),
-        "closed for cross-family flip, waiting for FileManager to reopen it")
+        "closed for rotation, waiting for FileManager to reopen it")
 end
 
 function ScreenWidget:onCloseWidget()
@@ -4143,9 +4156,6 @@ function ScreenWidget:onCloseWidget()
     self._layout_sw          = nil
     self._layout_content_h   = nil
     self._layout_inner_w     = nil
-    self._kb_rows            = {}
-    self._kb_row_by_key      = {}
-    self._kb_stop            = nil
     self._parked              = nil -- defensive: real close always ends any park
 
     local ClockMod = Registry.get("clock")
@@ -4265,8 +4275,10 @@ function ScreenEngine._open(instance_cfg, on_qa_tap, on_goal_tap)
         _on_goal_tap         = on_goal_tap,
         _cached_books_state  = _sget(id, "_cached_books_state"),
         _current_page        = _sget(id, "_current_page") or 1,
+        _rotation_page       = _sget(id, "_rotation_page"),
         _cfg_cache           = _sget(id, "_cfg_cache"),
     }
+    _sset(id, "_rotation_page", nil)
     _sset(id, "_instance", w)
     UIManager:show(w)
 

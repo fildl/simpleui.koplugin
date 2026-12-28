@@ -21,6 +21,7 @@ local VerticalGroup    = require("ui/widget/verticalgroup")
 local CoverPlaceholder = require("engines/sui_cover_placeholder")
 local CoverShadow      = require("engines/sui_cover_shadow")
 local CoverWarp        = require("engines/sui_cover_warp")
+local Focus            = require("engines/sui_focus")
 local CoverWidgets     = require("features/library/sui_cover_widgets")
 local Screen           = Device.screen
 local _ = require("infra/sui_i18n").translate
@@ -102,7 +103,7 @@ local SETTING_SHOW_PREFIX   = "_show_"           -- .. element id; default ON
 local STATS_ORDER_KEY       = "_stats_order"
 local MAIN_ORDER_KEY        = "_main_order"
 
--- Progress badge (pentagon overlay on the centre cover, same drawing
+-- Progress badge (bookmark overlay on the centre cover, same drawing
 -- primitive as the book-grid modules' progress badge) — off by default,
 -- unlike the _show_* elements above. Color follows the same
 -- "Follow Style / Dark / Light" 3-way choice as the book-grid modules'
@@ -352,7 +353,7 @@ local function getSH()
 end
 
 -- ---------------------------------------------------------------------------
--- Progress badge (pentagon) — delegated to the shared helper so the
+-- Progress badge (bookmark) — delegated to the shared helper so the
 -- drawing primitive matches every other progress badge in the app. Color
 -- and size come from the module's own settings.
 -- ---------------------------------------------------------------------------
@@ -381,7 +382,8 @@ end
 local fetchBookStats = BookStats.fetch
 
 -- Resolves a book's partial_md5_checksum: prefers the prefetched entry,
--- falling back to opening its docsettings sidecar.
+-- falling back to opening its docsettings sidecar. The handle is never closed:
+-- close() writes the sidecar, creating one for an unopened book.
 local function _resolveMd5(fp, prefetched_entry)
     local md5 = prefetched_entry and prefetched_entry.partial_md5_checksum
     if md5 then return md5 end
@@ -389,7 +391,6 @@ local function _resolveMd5(fp, prefetched_entry)
     local ok_ds, ds = pcall(DS.open, DS, fp)
     if ok_ds and ds then
         md5 = ds:readSetting("partial_md5_checksum")
-        pcall(function() ds:close() end)
     end
     return md5
 end
@@ -1019,26 +1020,20 @@ local getHeight
 -- D-pad stop ids of the covers next to the centre and of the centre cover.
 local FOCUS_IDS = { [-1] = "left", [0] = "book", [1] = "right" }
 
--- Registers the deck's D-pad stops, left to right: a side cover next to the
--- centre moves the deck as a tap on it does, the centre cover opens its book.
--- Called again when covers are patched in, under the same ids.
-local function setFocusStops(id, ctx, slots, nav)
-    if not ctx.kbStops then return end
-    local stops = {}
-    for rel = -1, 1 do
-        for _i, slot in ipairs(slots) do
-            if slot.rel == rel then
-                local cover = slot.container[slot.idx]
-                if not cover._cd_focusable then
-                    cover._cd_focusable = true
-                    UI.makeFocusable(UI.trackDimen(cover), rel == 0 and function() nav:_openCurrent() end
-                        or function() nav:_navigateSide(rel) end)
-                end
-                stops[#stops + 1] = { id = FOCUS_IDS[rel], widget = cover }
-            end
+-- Marks the deck's D-pad stops: a side cover next to the centre moves the
+-- deck as a tap on it does, the centre cover opens its book. Called again
+-- when covers are patched in, under the same ids.
+local function markFocusStops(id, slots, nav)
+    for _i, slot in ipairs(slots) do
+        local rel = slot.rel
+        if FOCUS_IDS[rel] then
+            Focus.stop(slot.container[slot.idx], {
+                id        = id .. ":" .. FOCUS_IDS[rel],
+                on_select = rel == 0 and function() nav:_openCurrent() end
+                    or function() nav:_navigateSide(rel) end,
+            })
         end
     end
-    ctx.kbStops(id, stops)
 end
 
 local function build(id, w, ctx)
@@ -1054,13 +1049,11 @@ local function build(id, w, ctx)
     local fps = getFps(source, ctx, showFinished(id, pfx))
     if not fps or #fps == 0 then
         logger.dbg("coverdeck: no books found, source=", source)
-        if ctx.kbStops then ctx.kbStops(id, {}) end
         return _emptyPlaceholder(w, getHeight(id, ctx), ctx.text_alpha, ctx.ink)
     end
 
     local SH = getSH()
     if not SH then
-        if ctx.kbStops then ctx.kbStops(id, {}) end
         return _emptyPlaceholder(w, getHeight(id, ctx), ctx.text_alpha, ctx.ink)
     end
 
@@ -1225,7 +1218,7 @@ local function build(id, w, ctx)
         end
         return true
     end
-    setFocusStops(id, ctx, slots, tappable)
+    markFocusStops(id, slots, tappable)
 
     function tappable:onSwipe(_, ges)
         local dir = ges.direction
@@ -1466,7 +1459,7 @@ local function updateCovers(id, widget, ctx)
             all_done = false
         end
     end
-    if changed and ctx then setFocusStops(id, ctx, widget._cover_slots, widget._cd_nav) end
+    if changed and ctx then markFocusStops(id, widget._cover_slots, widget._cd_nav) end
     return all_done, changed
 end
 
@@ -1495,9 +1488,9 @@ local function updateStats(id, widget, ctx)
         if expected_center_fp ~= fp then return false end
     end
 
-    -- Progress badge is composited into the cover widget tree at build time.
-    -- Percent/status changes on the badge require a full rebuild — same
-    -- contract as GridRenderer.updateStats for progress_style "badge".
+    -- Progress badge is composited into the cover widget tree, or into the
+    -- tilted covers' pixels, at build time. Percent/status changes on the
+    -- badge require a full rebuild.
     local pfx = (ctx and ctx.pfx) or ""
     if showProgressBadge(id, pfx) then return false end
 

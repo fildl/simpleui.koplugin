@@ -8,13 +8,6 @@ local Perf      = require("infra/sui_perf")
 
 local M = {}
 
--- Lazy: only needed on D-pad devices, inside gesture event handlers.
-local _FocusManager
-local function FocusManager()
-    _FocusManager = _FocusManager or require("ui/widget/focusmanager")
-    return _FocusManager
-end
-
 -- Lazy: only needed inside patchFileManagerClass callbacks, not at load time.
 local _Titlebar
 local function Titlebar()
@@ -26,6 +19,11 @@ end
 -- manager: the file manager created meanwhile defers listing its folder
 -- until it is exposed (see _materializeLazyListing).
 M.lazy_listing_pending = false
+
+-- The screen Dispatcher:execute sank to the bottom of the window stack while
+-- a dispatcher action runs (see sui_reader_return_patches), or nil. It stays
+-- the topmost screen for anything that orders screens meanwhile.
+M.sunk_screen = nil
 
 -- Coalescence flag: true while a navpager arrow-update is already scheduled,
 -- so duplicate scheduleIn(0) calls are dropped within the same event-loop tick.
@@ -164,6 +162,17 @@ end
 
 M.materializeLazyListing = _materializeLazyListing
 
+-- Marks file manager `fm` as navigated on purpose, so the screen reopen that
+-- a close in this same tick schedules leaves the screen closed. The mark is
+-- dropped the tick after next, once that reopen has run; a newer mark is kept.
+function M.markShowFolderPending(fm)
+    local mark = {}
+    fm._sui_show_folder_pending = mark
+    UIManager:tickAfterNext(function()
+        if fm._sui_show_folder_pending == mark then fm._sui_show_folder_pending = nil end
+    end)
+end
+
 -- Lists the folders behind the folder covers of the live file manager's page.
 local function _warmFolderCovers()
     local fm = liveFM()
@@ -274,7 +283,6 @@ local function _receivesNavbar(widget)
     return receives and true or false, desc
 end
 
-M.FocusManager = FocusManager
 M.Titlebar = Titlebar
 M.makeQaTap = _makeQaTap
 M.closeClosingNotice = closeClosingNotice
