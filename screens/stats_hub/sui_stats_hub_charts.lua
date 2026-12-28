@@ -1274,10 +1274,6 @@ local function _formatYearAgoMeta(book)
     local parts = {}
     local dur = Text.formatDuration(book.secs or 0)
     if dur and dur ~= "" then parts[#parts + 1] = dur end
-    local d = book.days or 0
-    if d > 0 then
-        parts[#parts + 1] = string.format(N_("%d day", "%d days", d), d)
-    end
     local p = book.pages or 0
     if p > 0 then
         parts[#parts + 1] = string.format(N_("%d page", "%d pages", p), p)
@@ -1417,10 +1413,10 @@ function HubCharts.yearAgoContent(opts)
     local shown    = math.min(#books, YEAR_AGO_MAX_ROWS)
     local row_gap  = SZ(Screen:scaleBySize(14))
     local sep_h    = SUIStyle.BORDER_SZ
-    local avail_h  = h - (shown - 1) * (row_gap + sep_h)
+    local avail_h  = math.max(1, h - (shown - 1) * (row_gap + sep_h))
     local max_rh   = SZ(Screen:scaleBySize(118))
-    local row_h    = math.max(SZ(Screen:scaleBySize(64)), math.min(max_rh, math.floor(avail_h / shown)))
-    local cov_h    = math.max(SZ(Screen:scaleBySize(56)), row_h - SZ(Screen:scaleBySize(4)))
+    local row_h    = math.min(max_rh, math.floor(avail_h / shown))
+    local cov_h    = math.max(SZ(Screen:scaleBySize(44)), row_h - SZ(Screen:scaleBySize(4)))
     local cov_w    = math.floor(cov_h * 2 / 3)
     local col_gap  = SZ(Screen:scaleBySize(14))
     local text_w   = math.max(SZ(Screen:scaleBySize(100)), w - cov_w - col_gap)
