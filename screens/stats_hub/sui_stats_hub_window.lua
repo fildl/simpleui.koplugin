@@ -624,9 +624,84 @@ function M.show(opts)
         }
     end
 
+    local function buildLibraryOverviewPage(inner_w, card_w, body_h, top_gap, SZ)
+        local data = Data.getLibraryOverview()
+        if not data or #data.items == 0 then return nil end
+
+        local second_tile
+        if data.authors and data.authors > 0 then
+            second_tile = {
+                icon  = "author",
+                label = _("Authors"),
+                value = Data.fmtCount(data.authors),
+                sub   = (data.series and data.series > 0)
+                    and string.format(N_("%d series", "%d series", data.series), data.series)
+                    or nil,
+            }
+        else
+            second_tile = {
+                icon  = "book",
+                label = _("To read"),
+                value = Data.fmtCount(data.to_read),
+            }
+        end
+
+        local kpi_row = Frames.tiles{
+            w     = card_w,
+            SZ    = SZ,
+            items = {
+                {
+                    icon  = "book",
+                    label = _("Library"),
+                    value = Data.fmtCount(data.total),
+                    sub   = string.format(_("%s finished"), data.read_share),
+                },
+                second_tile,
+            },
+        }
+
+        local gap         = SZ(Screen:scaleBySize(10))
+        local remaining_h = body_h - top_gap - kpi_row:getSize().h - gap
+        local cm_sub      = HubCharts.chartCardMetrics(inner_w, remaining_h, SZ, {
+            top_gap        = 0,
+            compact_footer = true,
+        })
+
+        local chart = HubCharts.languageBreakdown{
+            w     = cm_sub.content_w,
+            h     = cm_sub.plot_h,
+            SZ    = SZ,
+            items = data.items,
+            color = SUIStyle.accent(SUIStyle.COLOR.text_primary),
+        }
+        if not chart then return nil end
+
+        local footer_str = string.format(_("%s to read · %s finished"),
+            Data.fmtCount(data.to_read), data.read_share)
+
+        local status_card = HubCharts.chartCard{
+            metrics = cm_sub,
+            SZ      = SZ,
+            title   = _("Library Status"),
+            icon    = "book",
+            chart   = chart,
+            footer  = makeCaption(footer_str, cm_sub.content_w, SZ, false),
+        }
+
+        return VerticalGroup:new{
+            align = "left",
+            VerticalSpan:new{ width = top_gap },
+            kpi_row,
+            VerticalSpan:new{ width = gap },
+            status_card,
+        }
+    end
+
     local function buildBooksBlocks(ctx, inner_w, card_w, body_h, SZ)
-        local blocks = {}
-        local cm     = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
+        local is_all_time     = (selected_period == "all")
+        local is_current_year = (selected_period == current_year)
+        local blocks          = {}
+        local cm              = HubCharts.chartCardMetrics(inner_w, body_h, SZ)
 
         appendFullPageCard(blocks, cm.top_gap, buildBooksCompletedCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildBoughtVsReadCard(cm, SZ), false)
@@ -634,6 +709,14 @@ function M.show(opts)
         appendFullPageCard(blocks, cm.top_gap, buildFictionCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildLanguagesCard(cm, SZ), false)
         appendFullPageCard(blocks, cm.top_gap, buildNationalitiesCard(cm, SZ), false)
+
+        if is_current_year or is_all_time then
+            local lib_page = buildLibraryOverviewPage(inner_w, card_w, body_h, cm.top_gap, SZ)
+            if lib_page then
+                if #blocks > 0 then lib_page.force_new_page = true end
+                blocks[#blocks + 1] = lib_page
+            end
+        end
 
         if #blocks == 0 then
             return Frames.flow{

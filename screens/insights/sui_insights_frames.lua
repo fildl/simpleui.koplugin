@@ -77,7 +77,7 @@ end
 -- The icon `icon` in a box of `d` px, in the accent colour when one is set.
 local function badge(icon, d)
     local stat_slot = icon == "calendar_select" and "sui_stat_calendar" or ("sui_stat_" .. icon)
-    local override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. icon) or SUIStyle.getIcon(icon))
+    local override = SUIStyle.getIcon and (SUIStyle.getIcon(stat_slot) or SUIStyle.getIcon("sui_stat_" .. icon) or SUIStyle.getIcon("sui_browse_" .. icon) or SUIStyle.getIcon(icon))
     if override then
         local safe_file = SUIStyle.safeIconPath and SUIStyle.safeIconPath(override, nil) or override
         local ImageWidget = require("ui/widget/imagewidget")

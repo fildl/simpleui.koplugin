@@ -1931,6 +1931,150 @@ function Data.getYearAgoBooks(now_ts)
 end
 
 -- ---------------------------------------------------------------------------
+-- Library Overview (current device backlog & reading-status breakdown)
+-- ---------------------------------------------------------------------------
+
+local _LIB_IMAGE_EXTS = {
+    jpg = true, jpeg = true, png = true, webp = true,
+    bmp = true, gif  = true, tif = true, tiff = true,
+}
+
+local function _isLibraryAssetOrNote(filepath)
+    if type(filepath) ~= "string" or filepath == "" then return true end
+    local norm = filepath:gsub("\\", "/"):lower()
+    if norm:find("/%.covers/") or norm:find("/covers/") or norm:find("/notes/") then
+        return true
+    end
+    local fname = norm:match("([^/]+)$") or norm
+    if fname:sub(1, 1) == "." then return true end
+    if fname:match("%.cover$") or fname:match("%.cover%.[^.]+$") then
+        return true
+    end
+    local ext = fname:match("%.([^.]+)$")
+    if ext and _LIB_IMAGE_EXTS[ext] then return true end
+    return false
+end
+
+--- Returns a snapshot of the current library on the device:
+---   { total, finished, reading, unread, on_hold, to_read, read_share,
+---     authors, series, items = { { label, count, pct, is_unknown }, ... } }
+--- Returns nil when no books are found.
+function Data.getLibraryOverview()
+    if _cache.library_overview ~= nil then
+        return _cache.library_overview or nil
+    end
+
+    local ok_ls, LibraryScan = pcall(require, "engines/sui_library_scan")
+    local home = ok_ls and LibraryScan and LibraryScan.resolveHomeDir and LibraryScan.resolveHomeDir()
+    if not (home and type(LibraryScan.getFileList) == "function") then
+        _cache.library_overview = false
+        return nil
+    end
+
+    local ok_fl, files = pcall(LibraryScan.getFileList, home)
+    if not (ok_fl and type(files) == "table" and #files > 0) then
+        _cache.library_overview = false
+        return nil
+    end
+
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    local has_ds = ok_ds and DocSettings
+        and type(DocSettings.findSidecarFile) == "function"
+        and type(DocSettings.openSettingsFile) == "function"
+    local ok_bl, BookList = pcall(require, "ui/widget/booklist")
+
+    local finished, reading, unread, on_hold = 0, 0, 0, 0
+
+    for _, fp in ipairs(files) do
+        if not _isLibraryAssetOrNote(fp) then
+            local status, percent
+            if has_ds then
+                local ok_f, scf = pcall(DocSettings.findSidecarFile, DocSettings, fp)
+                if ok_f and scf then
+                    local ok_o, ds = pcall(DocSettings.openSettingsFile, scf)
+                    if ok_o and ds then
+                        local summary = ds:readSetting("summary")
+                        status  = type(summary) == "table" and summary.status or nil
+                        percent = ds:readSetting("percent_finished")
+                    end
+                elseif ok_f and not scf then
+                    status, percent = nil, 0
+                end
+            elseif ok_bl and BookList and type(BookList.getBookStatus) == "function" then
+                local ok_st, st = pcall(BookList.getBookStatus, fp)
+                if ok_st then status = st end
+            end
+
+            if status == "complete" then
+                finished = finished + 1
+            elseif status == "abandoned" then
+                on_hold = on_hold + 1
+            elseif status == "reading" or (tonumber(percent) or 0) > 0 then
+                reading = reading + 1
+            else
+                unread = unread + 1
+            end
+        end
+    end
+
+    local total = finished + reading + unread + on_hold
+    if total == 0 then
+        _cache.library_overview = false
+        return nil
+    end
+
+    local authors_cnt, series_cnt = 0, 0
+    local read_share = string.format("%d%%", math.floor((finished / total) * 100 + 0.5))
+    local ok_lc, LibraryCounts = pcall(require, "features/library/sui_library_counts")
+    if ok_lc and LibraryCounts then
+        if type(LibraryCounts.readShare) == "function" then
+            local ok_rs, rs = pcall(LibraryCounts.readShare, finished, total)
+            if ok_rs and rs then read_share = rs end
+        end
+        if type(LibraryCounts.get) == "function" then
+            local ok_g, lc = pcall(LibraryCounts.get)
+            if ok_g and type(lc) == "table" then
+                authors_cnt = tonumber(lc.authors) or 0
+                series_cnt  = tonumber(lc.series) or 0
+            end
+        end
+    end
+
+    local raw_buckets = {
+        { label = _("Finished"), count = finished, is_unknown = false },
+        { label = _("Reading"),  count = reading,  is_unknown = false },
+        { label = _("Unread"),   count = unread,   is_unknown = false },
+        { label = _("On Hold"),  count = on_hold,  is_unknown = true  },
+    }
+    local items = {}
+    for _, b in ipairs(raw_buckets) do
+        if b.count > 0 then
+            items[#items + 1] = {
+                label      = b.label,
+                count      = b.count,
+                pct        = math.floor((b.count / total) * 100 + 0.5),
+                is_unknown = b.is_unknown,
+            }
+        end
+    end
+
+    local res = {
+        total      = total,
+        finished   = finished,
+        reading    = reading,
+        unread     = unread,
+        on_hold    = on_hold,
+        to_read    = unread + on_hold,
+        read_share = read_share,
+        authors    = authors_cnt,
+        series     = series_cnt,
+        items      = items,
+    }
+    _cache.library_overview = res
+    return res
+end
+
+-- ---------------------------------------------------------------------------
 -- Formatting helpers
 -- ---------------------------------------------------------------------------
 
