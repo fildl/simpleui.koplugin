@@ -111,7 +111,49 @@ local _listing_caches = { _valid_rows_cache, _valid_facets_cache }
 -- was checked against.
 local _verified = {}
 
-local _doc_year_cache = {}
+-- Persistent EPUB publication-year cache (<settings>/simpleui/pub_years_cache.lua),
+-- keyed by filepath with file mtime validation so EPUB ZIP archives are only
+-- opened once across restarts instead of synchronously on every Library open.
+local _PUB_YEAR_STORE_REL = "/simpleui/pub_years_cache.lua"
+local _doc_year_cache     = nil -- nil = not yet loaded from disk; table once loaded
+local _doc_year_dirty     = false
+
+local function _openPubYearStore()
+    local ok_ds, DataStorage = pcall(require, "datastorage")
+    if not (ok_ds and DataStorage and DataStorage.getSettingsDir) then return nil end
+    local ok_ls, LuaSettings = pcall(require, "luasettings")
+    if not (ok_ls and LuaSettings) then return nil end
+    local path = DataStorage:getSettingsDir() .. _PUB_YEAR_STORE_REL
+    local dir  = path:match("^(.*)/[^/]+$")
+    if dir and lfs.attributes(dir, "mode") ~= "directory" then
+        pcall(lfs.mkdir, dir)
+    end
+    local ok, store = pcall(LuaSettings.open, LuaSettings, path)
+    return ok and store or nil
+end
+
+local function _loadDocYearCache()
+    if _doc_year_cache ~= nil then return _doc_year_cache end
+    _doc_year_cache = {}
+    local store = _openPubYearStore()
+    if store then
+        local saved = store:readSetting("years")
+        if type(saved) == "table" then
+            _doc_year_cache = saved
+        end
+    end
+    return _doc_year_cache
+end
+
+local function _flushDocYearCache()
+    if not _doc_year_dirty or not _doc_year_cache then return end
+    _doc_year_dirty = false
+    local store = _openPubYearStore()
+    if store then
+        store:saveSetting("years", _doc_year_cache)
+        pcall(store.flush, store)
+    end
+end
 
 -- Clears, in each of `caches`, every entry whose base_dir is `base_dir` or a
 -- subdirectory of it. base_dir == nil clears everything.
@@ -131,7 +173,6 @@ end
 function MetadataSource.clearCache(base_dir)
     clearScopes(_all_caches, base_dir)
     if not base_dir then
-        _doc_year_cache = {}
         _verified = {}
         return
     end
@@ -202,63 +243,63 @@ end
 
 local function readDocYear(filepath)
     if not filepath or type(filepath) ~= "string" then return nil end
-    if _doc_year_cache[filepath] ~= nil then
-        return _doc_year_cache[filepath] or nil
+    if not filepath:lower():match("%.epub$") then return nil end
+
+    local cache  = _loadDocYearCache()
+    local target = filepath
+    local attr   = lfs.attributes(target)
+    if not (attr and attr.mode == "file") then
+        if target:sub(1, 8) == "/mnt/us/" then
+            local alt = "/mnt/base-us/" .. target:sub(9)
+            local alt_attr = lfs.attributes(alt)
+            if alt_attr and alt_attr.mode == "file" then
+                target, attr = alt, alt_attr
+            end
+        elseif target:sub(1, 13) == "/mnt/base-us/" then
+            local alt = "/mnt/us/" .. target:sub(14)
+            local alt_attr = lfs.attributes(alt)
+            if alt_attr and alt_attr.mode == "file" then
+                target, attr = alt, alt_attr
+            end
+        end
+    end
+
+    if not (attr and attr.mode == "file") then
+        return nil
+    end
+
+    local mtime  = attr.modification or 0
+    local cached = cache[filepath]
+    if type(cached) == "table" and cached.mtime == mtime then
+        return cached.year or nil
     end
 
     local year = nil
-    if filepath:lower():match("%.epub$") then
-        local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-        local target = filepath
-
-        -- If file does not exist at filepath, check cross-mount (/mnt/us <-> /mnt/base-us)
-        if ok_lfs and lfs then
-            if lfs.attributes(target, "mode") ~= "file" then
-                if target:sub(1, 8) == "/mnt/us/" then
-                    local alt = "/mnt/base-us/" .. target:sub(9)
-                    if lfs.attributes(alt, "mode") == "file" then
-                        target = alt
-                    end
-                elseif target:sub(1, 13) == "/mnt/base-us/" then
-                    local alt = "/mnt/us/" .. target:sub(14)
-                    if lfs.attributes(alt, "mode") == "file" then
-                        target = alt
-                    end
-                end
-            end
-            -- If still not a file on disk, do not invoke libarchive (prevents terminal error spam)
-            if lfs.attributes(target, "mode") ~= "file" then
-                _doc_year_cache[filepath] = false
-                return nil
-            end
-        end
-
-        local ok_arc, Archiver = pcall(require, "ffi/archiver")
-        if ok_arc and Archiver and Archiver.Reader then
-            local reader = Archiver.Reader:new()
-            local ok_open = pcall(function() return reader:open(target) end)
-            if ok_open and reader then
-                local ok_iter, err_iter = pcall(function()
-                    for entry in reader:iterate() do
-                        if entry.mode == "file" and entry.path:lower():match("%.opf$") then
-                            local content = reader:extractToMemory(entry.path)
-                            if content then
-                                year = extractYearFromOpf(content)
-                                if year then break end
-                            end
+    local ok_arc, Archiver = pcall(require, "ffi/archiver")
+    if ok_arc and Archiver and Archiver.Reader then
+        local reader = Archiver.Reader:new()
+        local ok_open = pcall(function() return reader:open(target) end)
+        if ok_open and reader then
+            local ok_iter, err_iter = pcall(function()
+                for entry in reader:iterate() do
+                    if entry.mode == "file" and entry.path:lower():match("%.opf$") then
+                        local content = reader:extractToMemory(entry.path)
+                        if content then
+                            year = extractYearFromOpf(content)
+                            if year then break end
                         end
                     end
-                end)
-                if not ok_iter then
-                    local logger = require("logger")
-                    logger.warn("simpleui: damaged or unreadable epub archive:", target, tostring(err_iter))
                 end
-                pcall(function() reader:close() end)
+            end)
+            if not ok_iter then
+                logger.warn("simpleui: damaged or unreadable epub archive:", target, tostring(err_iter))
             end
+            pcall(function() reader:close() end)
         end
     end
 
-    _doc_year_cache[filepath] = year or false
+    cache[filepath] = { mtime = mtime, year = year or false }
+    _doc_year_dirty = true
     return year
 end
 
@@ -440,7 +481,7 @@ end
 -- The Calibre series wins as a name/index pair; the bookinfo index only
 -- survives when both sources name the same series. Series names are
 -- normalized (see FilterState.parseSeries) and get a comparison key.
-local function resolveRow(row, cal)
+local function resolveRow(row, cal, overrides)
     local name, suffix_index = FilterState.parseSeries(row.series)
     local index = row.series_index or suffix_index
 
@@ -457,7 +498,9 @@ local function resolveRow(row, cal)
         row.pub_year = cal.pub_year
     end
 
-    local overrides = SUISettings:readSetting(SETTING_PUB_YEAR_OVERRIDES)
+    if overrides == nil then
+        overrides = SUISettings:readSetting(SETTING_PUB_YEAR_OVERRIDES) or false
+    end
     if overrides and overrides[row[1]] ~= nil then
         row.pub_year = overrides[row[1]]
     end
@@ -625,11 +668,12 @@ local function fetchScopeRows(bim, base_dir)
     end
 
     local cal_index = loadCalibreIndex(base_dir, cal_stamp)
+    local overrides = SUISettings:readSetting(SETTING_PUB_YEAR_OVERRIDES) or false
     local seen = {}
     for _, row in ipairs(rows) do
         seen[row[1]] = true
         local cal = cal_index and (cal_index[row[1]] or (row[2] and cal_index[row[2]]))
-        resolveRow(row, cal)
+        resolveRow(row, cal, overrides)
     end
 
     if cal_index then
@@ -650,7 +694,7 @@ local function fetchScopeRows(bim, base_dir)
                     series_index = cal.series_index, keywords = cal.keywords,
                     pubdate = cal.pubdate, pub_year = cal.pub_year,
                 }
-                resolveRow(row)
+                resolveRow(row, nil, overrides)
                 rows[#rows + 1] = row
                 seen[fullpath] = true
             end
@@ -674,7 +718,7 @@ local function fetchScopeRows(bim, base_dir)
                         local row, has_sidecar = readSidecarRow(fullpath, fname)
                         if row then
                             local cal = cal_index and (cal_index[fullpath] or cal_index[fname])
-                            resolveRow(row, cal)
+                            resolveRow(row, cal, overrides)
                             rows[#rows + 1] = row
                             seen[fullpath] = true
                         end
@@ -697,6 +741,7 @@ local function fetchScopeRows(bim, base_dir)
         end
     end
 
+    _flushDocYearCache()
     _rows_calibre[rows] = cal_stamp
     return rows
 end

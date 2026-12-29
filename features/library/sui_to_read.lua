@@ -46,18 +46,30 @@ local function _isCoverOrImageAsset(filepath)
 end
 
 -- Returns true when the book at `filepath` belongs in the "To Read" tab:
--- Unread (status == nil and percent <= 0) or On Hold (status == "abandoned").
+-- Unread (never opened / percent <= 0) or On Hold (status == "abandoned").
+-- Reads only the sidecar (if one exists) without touching BookInfoManager
+-- SQLite or computing reading-speed stats, so listing 100+ books stays fast.
 function M.isToReadBook(filepath)
     if type(filepath) ~= "string" or filepath == "" then return false end
     if _isCoverOrImageAsset(filepath) then return false end
 
     local status, percent
-    local ok_sh, SH = pcall(require, "modules/sui_module_books_shared")
-    if ok_sh and SH and SH.getBookData then
-        local ok_d, data = pcall(SH.getBookData, filepath)
-        if ok_d and type(data) == "table" then
-            status  = data.status
-            percent = data.percent
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if ok_ds and DocSettings and type(DocSettings.findSidecarFile) == "function" then
+        local ok_f, scf = pcall(DocSettings.findSidecarFile, DocSettings, filepath)
+        if ok_f then
+            if not scf then
+                -- No sidecar on disk -> book has never been opened -> Unread.
+                return true
+            end
+            if type(DocSettings.openSettingsFile) == "function" then
+                local ok_o, ds = pcall(DocSettings.openSettingsFile, scf)
+                if ok_o and ds then
+                    local summary = ds:readSetting("summary")
+                    status  = type(summary) == "table" and summary.status or nil
+                    percent = ds:readSetting("percent_finished")
+                end
+            end
         end
     end
 

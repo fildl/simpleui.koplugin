@@ -74,6 +74,7 @@ local _DIR_CACHE_MAX = 300
 local _LISTING_PREFIX = 16
 local _dot_covers    = newLru(_DIR_CACHE_MAX) -- [dir] = { mtime=, file= }
 local _custom_covers = newLru(_DIR_CACHE_MAX) -- [vpath] = file or false
+local _custom_index  = {}                     -- [base_dirs_key] = indexed cover maps
 local _summaries     = newLru(64)             -- [dir] = { key=, books=, dirs= }
 local _misses        = newLru(_DIR_CACHE_MAX) -- [dir .. "\0" .. depth] = { stamp, dirs, mtimes, seen, listing }
 
@@ -85,6 +86,7 @@ end
 function CoverFinder.clearCache()
     _dot_covers.clear()
     _custom_covers.clear()
+    _custom_index = {}
     _summaries.clear()
     _misses.clear()
 end
@@ -160,16 +162,155 @@ function CoverFinder.findDotCover(dir_path)
     return found or nil
 end
 
+local _COVER_EXT_SET = {
+    jpg = true, jpeg = true, png = true, webp = true, gif = true, cover = true,
+}
+
+local function _normCoverKey(name)
+    if type(name) ~= "string" then return nil end
+    local s = name:lower():gsub("_", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+    return (s and s ~= "") and s or nil
+end
+
+-- Returns normalized lookup key if `fname` is a cover image file, or nil.
+local function _coverFileKey(fname)
+    if type(fname) ~= "string" or fname == "" or fname == "." or fname == ".." then return nil end
+    if fname:sub(1, 2) == "._" then return nil end
+    local low = fname:lower()
+    -- Match "<name>.cover.<img_ext>"
+    local base, ext2 = low:match("^(.+)%.cover%.([^%.]+)$")
+    if base and _COVER_EXT_SET[ext2] then
+        return _normCoverKey(base)
+    end
+    -- Match "<name>.cover" or "<name>.<img_ext>"
+    local base1, ext1 = low:match("^(.+)%.([^%.]+)$")
+    if base1 and _COVER_EXT_SET[ext1] then
+        return _normCoverKey(base1)
+    end
+    return nil
+end
+
+local _PLAIN_COVER_NAMES = {
+    ".cover", ".cover.jpg", ".cover.jpeg", ".cover.png", ".cover.webp", ".cover.gif",
+    ".cover.JPG", ".cover.JPEG", ".cover.PNG",
+    "cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "cover.gif",
+    "cover.JPG", "cover.JPEG", "cover.PNG",
+}
+
+local function _findCoverInsideDir(dpath)
+    for i = 1, #_PLAIN_COVER_NAMES do
+        local full = dpath .. "/" .. _PLAIN_COVER_NAMES[i]
+        if lfs.attributes(full, "mode") == "file" then
+            return full
+        end
+    end
+    return nil
+end
+
+local function _scanCoverDir(dpath, target_map)
+    local ok, iter, dir_obj = pcall(lfs.dir, dpath)
+    if not ok or type(iter) ~= "function" then return end
+    for fname in iter, dir_obj do
+        if fname ~= "." and fname ~= ".." and fname:sub(1, 2) ~= "._" then
+            local full = dpath .. "/" .. fname
+            local mode = lfs.attributes(full, "mode")
+            if mode == "file" then
+                local k = _coverFileKey(fname)
+                if k and not target_map[k] then
+                    target_map[k] = full
+                end
+            elseif mode == "directory" then
+                local k = _normCoverKey(fname)
+                if k and not target_map[k] then
+                    local inner = _findCoverInsideDir(full)
+                    if inner then target_map[k] = inner end
+                end
+            end
+        end
+    end
+end
+
+-- Builds a session-cached directory index of all custom cover files across the
+-- existing candidate base directories. Turns ~2,700 stat() calls per folder
+-- into O(1) table lookups.
+local function _getCustomIndex(base_dirs)
+    local key = table.concat(base_dirs, "\0")
+    local idx = _custom_index[key]
+    if idx then return idx end
+
+    idx = { by_dim = {}, global = {}, subdirs = {}, subdir_covers = {} }
+    for _, bdir in ipairs(base_dirs) do
+        if lfs.attributes(bdir, "mode") == "directory" then
+            -- Index covers/ and .covers/ (both root files and per-dimension subfolders).
+            for _, cname in ipairs({ "covers", ".covers" }) do
+                local cdir = bdir .. "/" .. cname
+                if lfs.attributes(cdir, "mode") == "directory" then
+                    local ok, iter, dir_obj = pcall(lfs.dir, cdir)
+                    if ok and type(iter) == "function" then
+                        for entry_name in iter, dir_obj do
+                            if entry_name ~= "." and entry_name ~= ".." and entry_name:sub(1, 2) ~= "._" then
+                                local full = cdir .. "/" .. entry_name
+                                local mode = lfs.attributes(full, "mode")
+                                if mode == "file" then
+                                    local k = _coverFileKey(entry_name)
+                                    if k and not idx.global[k] then
+                                        idx.global[k] = full
+                                    end
+                                elseif mode == "directory" then
+                                    local dim_low = entry_name:lower()
+                                    local dim_map = idx.by_dim[dim_low]
+                                    if not dim_map then
+                                        dim_map = {}
+                                        idx.by_dim[dim_low] = dim_map
+                                    end
+                                    _scanCoverDir(full, dim_map)
+                                    -- Also allow a named folder directly under covers/ holding .cover
+                                    local k = _normCoverKey(entry_name)
+                                    if k and not idx.global[k] then
+                                        local inner = _findCoverInsideDir(full)
+                                        if inner then idx.global[k] = inner end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Record real immediate subfolders of bdir so `<bdir>/<name>/.cover`
+            -- is only probed when a folder with that name actually exists on disk.
+            local ok_b, iter_b, dir_b = pcall(lfs.dir, bdir)
+            if ok_b and type(iter_b) == "function" then
+                for sub in iter_b, dir_b do
+                    if sub ~= "." and sub ~= ".." and sub:sub(1, 1) ~= "."
+                            and sub ~= "covers" and not sub:match("%.sdr$") then
+                        local k = _normCoverKey(sub)
+                        if k and not idx.subdirs[k] then
+                            local full = bdir .. "/" .. sub
+                            if lfs.attributes(full, "mode") == "directory" then
+                                idx.subdirs[k] = full
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    _custom_index[key] = idx
+    return idx
+end
+
 -- Returns the path to a custom cover image file for a virtual folder (e.g.
--- nationality, author), or nil.
+-- nationality, author, series), or nil. Both hits and misses are cached.
 function CoverFinder.findCustomCover(dir_path, entry)
     if not dir_path then return nil end
     local cached = _custom_covers.get(dir_path)
-    if cached then return cached end
+    if cached ~= nil then return cached or nil end
 
-    local base_dir = entry and entry.virtual_base_dir
+    local base_dir  = entry and entry.virtual_base_dir
     local dimension = entry and entry.virtual_dimension
-    local value = entry and entry.virtual_value
+    local value     = entry and entry.virtual_value
 
     if not (dimension and value and base_dir) then
         local ok_vp, VirtualPath = pcall(require, "features/library/sui_virtual_path")
@@ -220,90 +361,31 @@ function CoverFinder.findCustomCover(dir_path, entry)
         value = (entry and entry.text) or dir_path:match("([^/]+)/*$")
     end
 
-    if #base_dirs == 0 or not value then
+    local key = _normCoverKey(value and tostring(value))
+    if #base_dirs == 0 or not key then
+        _custom_covers.set(dir_path, false)
         return nil
     end
 
-    local val_str = tostring(value)
-    local variants = { val_str, val_str:lower() }
-    local underscore_val = val_str:gsub(" ", "_")
-    if underscore_val ~= val_str then
-        variants[#variants + 1] = underscore_val
-        variants[#variants + 1] = underscore_val:lower()
-    end
-
-    local candidates = {}
-    for _, bdir in ipairs(base_dirs) do
-        for _, v in ipairs(variants) do
-            if dimension then
-                candidates[#candidates + 1] = bdir .. "/covers/" .. dimension .. "/" .. v
-                candidates[#candidates + 1] = bdir .. "/.covers/" .. dimension .. "/" .. v
-            end
-            candidates[#candidates + 1] = bdir .. "/covers/" .. v
-            candidates[#candidates + 1] = bdir .. "/.covers/" .. v
-            candidates[#candidates + 1] = bdir .. "/" .. v .. "/.cover"
-            candidates[#candidates + 1] = bdir .. "/" .. v .. "/cover"
-            if dimension then
-                candidates[#candidates + 1] = bdir .. "/covers/" .. dimension .. "/" .. v .. "/.cover"
-                candidates[#candidates + 1] = bdir .. "/covers/" .. dimension .. "/" .. v .. "/cover"
-            end
-        end
-    end
-
+    local idx = _getCustomIndex(base_dirs)
     local found = nil
-    for _, prefix in ipairs(candidates) do
-        for _, ext in ipairs(_COVER_EXTS) do
-            local candidate = prefix .. ext
-            if lfs.attributes(candidate, "mode") == "file" then
-                found = candidate
-                break
-            end
-        end
-        if found then break end
+    if dimension then
+        local dim_map = idx.by_dim[dimension:lower()]
+        if dim_map then found = dim_map[key] end
     end
-
-    -- Directory scan fallback (fuzzy match in covers/<dimension>, .covers/<dimension>,
-    -- covers/, and .covers/ — handles case, spaces/underscores, and .cover/.cover.*).
     if not found then
-        local scan_dirs = {}
-        for _, bdir in ipairs(base_dirs) do
-            if dimension then
-                scan_dirs[#scan_dirs + 1] = bdir .. "/covers/" .. dimension
-                scan_dirs[#scan_dirs + 1] = bdir .. "/.covers/" .. dimension
-            end
-            scan_dirs[#scan_dirs + 1] = bdir .. "/covers"
-            scan_dirs[#scan_dirs + 1] = bdir .. "/.covers"
+        found = idx.global[key]
+    end
+    if not found and idx.subdirs[key] then
+        local sc = idx.subdir_covers[key]
+        if sc == nil then
+            sc = _findCoverInsideDir(idx.subdirs[key]) or false
+            idx.subdir_covers[key] = sc
         end
-        for _, dpath in ipairs(scan_dirs) do
-            if lfs.attributes(dpath, "mode") == "directory" then
-                for fname in lfs.dir(dpath) do
-                    if fname ~= "." and fname ~= ".." then
-                        local f_lower = fname:lower()
-                        local f_base  = f_lower:match("^(.+)%.[^%.]+$") or f_lower
-                        local f_base2 = f_base:match("^(.+)%.[^%.]+$") or f_base
-                        for _, v in ipairs(variants) do
-                            local vl = v:lower()
-                            if f_base == vl or f_base2 == vl
-                                    or f_base:gsub("_", " ") == vl
-                                    or f_base2:gsub("_", " ") == vl then
-                                local full = dpath .. "/" .. fname
-                                if lfs.attributes(full, "mode") == "file" then
-                                    found = full
-                                    break
-                                end
-                            end
-                        end
-                    end
-                    if found then break end
-                end
-            end
-            if found then break end
-        end
+        if sc then found = sc end
     end
 
-    if found then
-        _custom_covers.set(dir_path, found)
-    end
+    _custom_covers.set(dir_path, found or false)
     return found
 end
 

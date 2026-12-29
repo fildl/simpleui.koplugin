@@ -264,6 +264,15 @@ local function _goHome(target_fm)
         if BM.isEnabled and BM.isEnabled() then
             local mode = BM.getSavedMode and BM.getSavedMode()
             if mode and mode ~= "normal" then
+                -- Fast path: already at this virtual mode's root with a built
+                -- listing — avoid a full changeToPath + cover grid rebuild.
+                if BM.isAtVirtualRoot and BM.isAtVirtualRoot(fc, mode)
+                        and fc.item_table and #fc.item_table > 0 then
+                    if fc.page and fc.page ~= 1 then
+                        pcall(fc.onGotoPage, fc, 1)
+                    end
+                    return true
+                end
                 fc.path = home
                 BM.activateMode(target_fm, mode)
                 return true
